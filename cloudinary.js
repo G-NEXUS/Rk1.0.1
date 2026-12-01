@@ -250,6 +250,10 @@ function countLegacyPhotos(products) {
   return count;
 }
 
+function hasLegacyPhotos(product) {
+  return countLegacyPhotos([product]) > 0;
+}
+
 module.exports = {
   isCloudinaryConfigured,
   getCloudinaryCloudName,
@@ -262,4 +266,5 @@ module.exports = {
   uploadDataUriToCloudinary,
   prepareProductPhotosForSave,
   countLegacyPhotos,
+  hasLegacyPhotos,
 };

@@ -106,6 +106,37 @@ async function fetchUpstream(apiPath, options = {}) {
   }
 }
 
+function storageUnavailable(res) {
+  return res.status(503).json({
+    code: 'storage/mongodb-unavailable',
+    error: 'Durable MongoDB storage is unavailable. Configure MONGODB_URI and verify MongoDB Atlas network access before retrying.',
+  });
+}
+
+function cloudinaryUnavailable(res) {
+  return res.status(503).json({
+    code: 'media/cloudinary-unavailable',
+    error: 'Cloudinary image storage is unavailable. Configure CLOUDINARY_URL and retry the image save.',
+  });
+}
+
+function requireDurableMongo(req, res, next) {
+  if (db.isEphemeralRuntime() && !db.isMongoReady()) {
+    return storageUnavailable(res);
+  }
+  return next();
+}
+
+function rejectEphemeralWriteFallback(req, res, next) {
+  if (req.path === '/auth/providers') {
+    return next();
+  }
+  if (db.isEphemeralRuntime() && !db.isMongoReady()) {
+    return storageUnavailable(res);
+  }
+  return next();
+}
+
 // ---------- Stateless HMAC Auth Tokens (Direct MongoDB / Local Mode) ----------
 function signToken(uid) {
   const payload = Buffer.from(
@@ -331,10 +362,15 @@ app.get('/api/products/:id/photo/:index', async (req, res, next) => {
 
 // ---------- Health & Auth Provider Discovery ----------
 app.get('/api/health', (req, res) => {
-  res.json({
-    ok: true,
-    dbConnected: db.isMongoReady(),
-    mode: db.isMongoReady() ? 'mongodb' : (useUpstreamProxy() ? 'upstream' : 'local'),
+  const mongoConnected = db.isMongoReady();
+  const upstreamAvailable = useUpstreamProxy();
+  const durableReady = mongoConnected || upstreamAvailable || !db.isEphemeralRuntime();
+  res.status(durableReady ? 200 : 503).json({
+    ok: durableReady,
+    dbConnected: mongoConnected,
+    mongodbConfigured: db.isDurableStorageConfigured(),
+    mode: mongoConnected ? 'mongodb' : (upstreamAvailable ? 'upstream' : (db.isEphemeralRuntime() ? 'unavailable' : 'local')),
+    durableStorage: mongoConnected,
   });
 });
 
@@ -345,7 +381,7 @@ app.get('/api/auth/providers', (req, res) => {
   });
 });
 
-app.post('/api/auth/google', async (req, res, next) => {
+app.post('/api/auth/google', requireDurableMongo, async (req, res, next) => {
   try {
     if (!GOOGLE_CLIENT_ID) {
       return res.status(503).json({ error: 'Google Sign-In is not configured on this server yet.' });
@@ -378,7 +414,7 @@ app.post('/api/auth/google', async (req, res, next) => {
 });
 
 // ---------- Admin Media Status & Cloudinary Migration ----------
-app.get('/api/admin/media-status', async (req, res, next) => {
+app.get('/api/admin/media-status', requireDurableMongo, async (req, res, next) => {
   try {
     const user = await resolveUserFromRequest(req);
     if (!user) return res.status(401).json({ error: 'Authentication required.' });
@@ -394,7 +430,7 @@ app.get('/api/admin/media-status', async (req, res, next) => {
   }
 });
 
-app.post('/api/admin/migrate-photos', async (req, res, next) => {
+app.post('/api/admin/migrate-photos', requireDurableMongo, async (req, res, next) => {
   try {
     const user = await resolveUserFromRequest(req);
     if (!user) return res.status(401).json({ error: 'Authentication required.' });
@@ -545,6 +581,10 @@ app.use('/api', async (req, res, next) => {
         console.log('[Storefront Sync] Upstream unavailable, checking local fallback:', err.message);
       }
 
+      if (db.isEphemeralRuntime() && !db.isMongoReady()) {
+        return storageUnavailable(res);
+      }
+
       const [localProducts, localMeta] = await Promise.all([
         db.listProducts(),
         db.getCategoriesMeta(),
@@ -573,6 +613,9 @@ app.use('/api', async (req, res, next) => {
       } catch (err) {
         console.log('[Products Sync] Upstream unavailable, checking local fallback:', err.message);
       }
+      if (db.isEphemeralRuntime() && !db.isMongoReady()) {
+        return storageUnavailable(res);
+      }
       const localProducts = await db.listProducts();
       if (!localProducts.length) {
         return res.status(503).json({
@@ -594,6 +637,10 @@ app.use('/api', async (req, res, next) => {
       const preparedBody = req.method === 'PUT'
         ? await media.prepareProductPhotosForSave(productId, req.body || {}, { loadRawProducts: loadAllRawProducts })
         : undefined;
+
+      if (req.method === 'PUT' && db.isEphemeralRuntime() && media.hasLegacyPhotos(preparedBody)) {
+        return cloudinaryUnavailable(res);
+      }
 
       try {
         const upstreamRes = await fetchUpstream(req.originalUrl, {
@@ -643,6 +690,10 @@ app.use('/api', async (req, res, next) => {
         console.log('[Product Write] Upstream returned', upstreamRes.status, 'for', req.method, productId, '— using local fallback store.');
       } catch (err) {
         console.log('[Product Write] Upstream unreachable, using local fallback store:', err.message);
+      }
+
+      if (db.isEphemeralRuntime() && !db.isMongoReady()) {
+        return storageUnavailable(res);
       }
 
       // Fallback to local store when verified as admin
@@ -698,6 +749,9 @@ app.use('/api', async (req, res, next) => {
         console.log('[Category Save] Upstream returned', upstreamRes.status, '— using local fallback store.');
       } catch (err) {
         console.log('[Category Save] Upstream unreachable, using local fallback store:', err.message);
+      }
+      if (db.isEphemeralRuntime() && !db.isMongoReady()) {
+        return storageUnavailable(res);
       }
       const user = await resolveUserFromRequest(req);
       if (!user) return res.status(401).json({ error: 'Your session expired. Please sign in again.' });
@@ -796,6 +850,7 @@ function requireAdmin(req, res, next) {
 }
 
 app.use('/api', attachUser);
+app.use('/api', rejectEphemeralWriteFallback);
 
 // ---------- Public Storefront Data ----------
 
@@ -1002,6 +1057,9 @@ async function handleSaveProduct(req, res, next) {
     const prepared = await media.prepareProductPhotosForSave(req.params.id, req.body || {}, {
       loadRawProducts: () => db.listProducts(),
     });
+    if (db.isEphemeralRuntime() && media.hasLegacyPhotos(prepared)) {
+      return cloudinaryUnavailable(res);
+    }
     const product = await db.saveProduct(req.params.id, prepared);
     res.json({ product: media.registerProductPhotos(product) });
   } catch (err) {
@@ -1200,6 +1258,9 @@ app.use('/api', (req, res) => {
 // API error handler
 app.use((err, req, res, next) => {
   if (req.path.startsWith('/api')) {
+    if (err?.code === 'storage/mongodb-unavailable' || err?.status === 503) {
+      return storageUnavailable(res);
+    }
     if (err?.type === 'entity.too.large' || err?.status === 413) {
       return res.status(413).json({ error: 'Product photos are too large to upload at once. Try fewer or smaller photos.' });
     }

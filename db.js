@@ -161,6 +161,12 @@ function loadLocalStore() {
 const memoryStore = loadLocalStore();
 
 function persistLocalStore() {
+  if (isEphemeralRuntime()) {
+    const error = new Error('Durable MongoDB storage is required on Vercel.');
+    error.code = 'storage/mongodb-unavailable';
+    error.status = 503;
+    throw error;
+  }
   try {
     fs.writeFileSync(LOCAL_STORE_PATH, JSON.stringify(memoryStore, null, 2), 'utf8');
   } catch (err) {
@@ -169,6 +175,11 @@ function persistLocalStore() {
 }
 
 let mongoConnected = false;
+
+function isEphemeralRuntime() {
+  const value = String(process.env.VERCEL || '').trim().toLowerCase();
+  return value === '1' || value === 'true' || value === 'yes';
+}
 
 mongoose.connection.on('connected', () => {
   mongoConnected = true;
@@ -293,6 +304,10 @@ async function ensureDBConnected() {
 
 function isMongoReady() {
   return mongoConnected && mongoose.connection.readyState === 1;
+}
+
+function isDurableStorageConfigured() {
+  return Boolean(normalizeMongoUri(process.env.MONGODB_URI || process.env.MONGO_URI || ''));
 }
 
 function isObjectIdHex(value) {
@@ -827,6 +842,7 @@ function userIdentityKey(entry) {
 
 function recordKnownUsers(entries = []) {
   if (!Array.isArray(entries) || !entries.length) return;
+  if (isEphemeralRuntime() && !isMongoReady()) return;
   if (!memoryStore.analytics) {
     memoryStore.analytics = { totalViews: 0, visitorIds: [], knownUserKeys: [] };
   }
@@ -980,6 +996,8 @@ module.exports = {
   connectDB,
   ensureDBConnected,
   isMongoReady,
+  isEphemeralRuntime,
+  isDurableStorageConfigured,
   publicUser,
   listProducts,
   saveProduct,
