@@ -443,6 +443,9 @@ app.post('/api/admin/migrate-photos', requireDurableMongo, async (req, res, next
     const rawProducts = await loadAllRawProducts();
     let migratedProducts = 0;
     let uploadedPhotos = 0;
+    let failedProducts = 0;
+    let failedPhotos = 0;
+    const failures = [];
     const authHeader = req.headers.authorization || '';
 
     for (const prod of rawProducts) {
@@ -454,6 +457,12 @@ app.post('/api/admin/migrate-photos', requireDurableMongo, async (req, res, next
       const updatedBody = await media.prepareProductPhotosForSave(prod.id, prod);
       const afterCount = media.countLegacyPhotos([updatedBody]);
       const uploadedForProduct = Math.max(0, beforeCount - afterCount);
+      if (afterCount > 0) {
+        failedProducts++;
+        failedPhotos += afterCount;
+        failures.push({ id: prod.id, remainingLegacy: afterCount });
+        continue;
+      }
       if (uploadedForProduct === 0) continue;
 
       let savedUpstream = false;
@@ -483,11 +492,22 @@ app.post('/api/admin/migrate-photos', requireDurableMongo, async (req, res, next
 
     invalidateCatalogCache();
     const freshProducts = await loadAllRawProducts();
-    return res.json({
+    const result = {
       migratedProducts,
       uploadedPhotos,
+      failedProducts,
+      failedPhotos,
       remainingLegacy: media.countLegacyPhotos(freshProducts),
-    });
+      failures,
+    };
+    if (failedProducts > 0 || result.remainingLegacy > 0) {
+      return res.status(503).json({
+        code: 'media/cloudinary-migration-incomplete',
+        error: 'Some product images could not be transferred to Cloudinary. No partially migrated product was saved.',
+        ...result,
+      });
+    }
+    return res.json(result);
   } catch (err) {
     return next(err);
   }
