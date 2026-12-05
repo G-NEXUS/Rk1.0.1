@@ -817,7 +817,7 @@ async function consumePasswordReset(rawToken, newPasswordHash) {
   if (!reset) return false;
   const userClauses = [];
   if (reset.uid) {
-    userClauses.push({ uid: reset.uid }, { firebaseUid: reset.uid });
+    userClauses.push({ uid: reset.uid });
     if (isObjectIdHex(reset.uid)) userClauses.push({ _id: new mongoose.Types.ObjectId(reset.uid) });
   }
   if (reset.email) userClauses.push({ email: reset.email });
@@ -835,7 +835,7 @@ function userIdentityKey(entry) {
   if (!entry || typeof entry !== 'object') return '';
   const email = String(entry.email || '').trim().toLowerCase();
   if (email) return `email:${email}`;
-  const uid = String(entry.uid || entry.firebaseUid || '').trim();
+  const uid = String(entry.uid || '').trim();
   if (uid) return `uid:${uid}`;
   return '';
 }

@@ -572,15 +572,234 @@ function bulkLineMarkup(product) {
         : '';
 }
 
-// Products grouped by category: one grid per category, in category order, with no headings.
-function productSectionsMarkup(products) {
+// Products grouped by category: one row per category, in category order, with no headings.
+function productSectionsMarkup(products, { infiniteSlide = false } = {}) {
     const names = getCategories(products);
     const groups = names
         .map(name => products.filter(product => product.category === name))
         .filter(group => group.length);
     const uncategorized = products.filter(product => !product.category);
     if (uncategorized.length) groups.push(uncategorized);
-    return groups.map(group => `<div class="category-section"><div class="product-grid">${group.map(productCard).join('')}</div></div>`).join('');
+
+    if (!infiniteSlide) {
+        return groups.map(group => `<div class="category-section"><div class="product-grid">${group.map(productCard).join('')}</div></div>`).join('');
+    }
+
+    return groups.map((group, index) => {
+        const copiesPerHalf = Math.max(1, Math.ceil(8 / group.length));
+        const unitMarkup = group.map(productCard).join('');
+        const halfMarkup = unitMarkup.repeat(copiesPerHalf);
+        const dir = index % 2 === 0 ? 1 : -1;
+        return `<div class="category-section category-slider-section">
+            <div class="infinity-slider-shell">
+                <button type="button" class="infinity-nav-btn is-prev" aria-label="Slide products left" onclick="nudgeInfinitySlider(this, -1)">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+                </button>
+                <div class="infinity-slider-viewport" data-infinity-slider data-direction="${dir}" tabindex="0" aria-label="Sliding product row">
+                    <div class="infinity-slider-track">
+                        <div class="infinity-slider-group">${halfMarkup}</div>
+                        <div class="infinity-slider-group" aria-hidden="true">${halfMarkup}</div>
+                    </div>
+                </div>
+                <button type="button" class="infinity-nav-btn is-next" aria-label="Slide products right" onclick="nudgeInfinitySlider(this, 1)">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+                </button>
+            </div>
+        </div>`;
+    }).join('');
+}
+
+let infinitySliderRafId = 0;
+let infinitySliderAbort = null;
+let lastHomeProductsSignature = '';
+
+function productsSignature(products) {
+    return (Array.isArray(products) ? products : [])
+        .map(p => `${p.id}:${p.name}:${p.price}:${p.promoPrice ?? ''}:${p.bulkPrice ?? ''}:${p.category ?? ''}:${p.image ?? ''}`)
+        .join('|');
+}
+
+function cleanupInfinitySliders() {
+    if (infinitySliderRafId) {
+        cancelAnimationFrame(infinitySliderRafId);
+        infinitySliderRafId = 0;
+    }
+    if (infinitySliderAbort) {
+        infinitySliderAbort.abort();
+        infinitySliderAbort = null;
+    }
+}
+
+function getInfinityLoopSpan(viewport) {
+    const groups = viewport?.querySelectorAll('.infinity-slider-group');
+    if (!groups || groups.length < 2) return 0;
+    return groups[1].offsetLeft - groups[0].offsetLeft;
+}
+
+function wrapInfinityViewport(viewport, span) {
+    if (!viewport || !(span > 0)) return;
+    if (viewport.scrollLeft >= span) {
+        viewport.scrollLeft -= span * Math.floor(viewport.scrollLeft / span);
+    } else if (viewport.scrollLeft <= 1) {
+        viewport.scrollLeft += span;
+    }
+}
+
+function nudgeInfinitySlider(button, direction) {
+    const shell = button?.closest('.infinity-slider-shell');
+    const viewport = shell?.querySelector('[data-infinity-slider]');
+    if (!viewport) return;
+    const span = getInfinityLoopSpan(viewport);
+    const card = viewport.querySelector('.product-card');
+    const step = (card ? card.getBoundingClientRect().width + 14 : 240) * 1.5;
+    viewport.dataset.pauseUntil = String(Date.now() + 2600);
+    if (span > 0) {
+        if (direction < 0 && viewport.scrollLeft < step + 8) {
+            viewport.scrollLeft += span;
+        } else if (direction > 0 && viewport.scrollLeft + step > span * 1.85) {
+            viewport.scrollLeft -= span;
+        }
+    }
+    viewport.scrollBy({ left: direction * step, behavior: 'smooth' });
+}
+
+function initInfinitySliders() {
+    cleanupInfinitySliders();
+    const viewports = [...document.querySelectorAll('[data-infinity-slider]')];
+    if (!viewports.length) return;
+
+    infinitySliderAbort = new AbortController();
+    const { signal } = infinitySliderAbort;
+    const reduceMotion = typeof window.matchMedia === 'function'
+        && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    const stateList = viewports.map((viewport, idx) => {
+        const dir = Number(viewport.dataset.direction) < 0 ? -1 : 1;
+        const speed = (34 + (idx % 3) * 6) * dir;
+        const state = {
+            viewport,
+            dir,
+            speed,
+            subPixel: 0,
+            hovered: false,
+            focused: false,
+            touching: false,
+            dragging: false,
+            dragStartX: 0,
+            dragStartScroll: 0,
+            moved: false,
+            suppressClickUntil: 0
+        };
+
+        const span = getInfinityLoopSpan(viewport);
+        if (span > 0) {
+            viewport.scrollLeft = dir < 0 ? Math.max(24, span * 0.65) : 4;
+        }
+
+        viewport.addEventListener('dragstart', e => e.preventDefault());
+        viewport.addEventListener('click', (e) => {
+            if (Date.now() < state.suppressClickUntil) {
+                e.preventDefault();
+                e.stopPropagation();
+            }
+        }, true);
+        viewport.addEventListener('mouseenter', () => { state.hovered = true; });
+        viewport.addEventListener('mouseleave', () => { state.hovered = false; });
+        viewport.addEventListener('focusin', () => { state.focused = true; });
+        viewport.addEventListener('focusout', () => { state.focused = false; });
+        viewport.addEventListener('touchstart', () => {
+            state.touching = true;
+            viewport.dataset.pauseUntil = String(Date.now() + 1800);
+        }, { passive: true });
+        viewport.addEventListener('touchend', () => {
+            state.touching = false;
+            viewport.dataset.pauseUntil = String(Date.now() + 1400);
+        }, { passive: true });
+        viewport.addEventListener('touchcancel', () => { state.touching = false; }, { passive: true });
+        viewport.addEventListener('wheel', () => {
+            viewport.dataset.pauseUntil = String(Date.now() + 1800);
+        }, { passive: true });
+        viewport.addEventListener('scroll', () => {
+            const loopSpan = getInfinityLoopSpan(viewport);
+            wrapInfinityViewport(viewport, loopSpan);
+        }, { passive: true });
+
+        viewport.addEventListener('pointerdown', (e) => {
+            if (e.pointerType === 'touch' || e.button !== 0) return;
+            if (e.target.closest('button, input, select')) return;
+            state.dragging = true;
+            state.moved = false;
+            state.dragStartX = e.clientX;
+            state.dragStartScroll = viewport.scrollLeft;
+            viewport.classList.add('is-dragging');
+        });
+
+        window.addEventListener('pointermove', (e) => {
+            if (!state.dragging) return;
+            const dx = e.clientX - state.dragStartX;
+            if (Math.abs(dx) > 5) state.moved = true;
+            const loopSpan = getInfinityLoopSpan(viewport);
+            let next = state.dragStartScroll - dx;
+            if (loopSpan > 0) {
+                if (next <= 1) {
+                    next += loopSpan;
+                    state.dragStartScroll += loopSpan;
+                } else if (next >= loopSpan) {
+                    next -= loopSpan;
+                    state.dragStartScroll -= loopSpan;
+                }
+            }
+            viewport.scrollLeft = next;
+        }, { signal });
+
+        const endDrag = () => {
+            if (!state.dragging) return;
+            state.dragging = false;
+            viewport.classList.remove('is-dragging');
+            if (state.moved) {
+                state.suppressClickUntil = Date.now() + 180;
+                viewport.dataset.pauseUntil = String(Date.now() + 1600);
+            }
+        };
+        window.addEventListener('pointerup', endDrag, { signal });
+        window.addEventListener('pointercancel', endDrag, { signal });
+
+        return state;
+    });
+
+    if (reduceMotion) return;
+
+    let lastTime = performance.now();
+    const tick = (now) => {
+        if (!document.body.contains(stateList[0]?.viewport)) {
+            infinitySliderRafId = 0;
+            return;
+        }
+        const dt = Math.min(0.05, Math.max(0, (now - lastTime) / 1000));
+        lastTime = now;
+        const nowMs = Date.now();
+
+        for (const state of stateList) {
+            const { viewport } = state;
+            const pauseUntil = Number(viewport.dataset.pauseUntil) || 0;
+            if (state.hovered || state.focused || state.touching || state.dragging || nowMs < pauseUntil) {
+                continue;
+            }
+            const span = getInfinityLoopSpan(viewport);
+            if (!(span > 0)) continue;
+            state.subPixel += state.speed * dt;
+            if (Math.abs(state.subPixel) >= 1) {
+                const delta = Math.trunc(state.subPixel);
+                state.subPixel -= delta;
+                viewport.scrollLeft += delta;
+                wrapInfinityViewport(viewport, span);
+            }
+        }
+
+        infinitySliderRafId = requestAnimationFrame(tick);
+    };
+
+    infinitySliderRafId = requestAnimationFrame(tick);
 }
 
 // The banner lives in index.html; its letters animate the first time it is drawn,
@@ -596,15 +815,17 @@ function heroMarkup() {
 
 function renderHome() {
     const products = getProducts();
+    lastHomeProductsSignature = productsSignature(products);
     app.innerHTML = `${heroMarkup()}
     <section class="shop-section">
         <h2 class="section-title">Our Products</h2>
         ${products.length
-            ? productSectionsMarkup(products)
+            ? productSectionsMarkup(products, { infiniteSlide: true })
             : (store.loadError
                 ? '<div class="empty-state"><p>Products could not be loaded right now. Please check your connection or database configuration and try again.</p><button type="button" class="btn mt-20" onclick="retryLoadStore(this)">Retry Loading Products</button></div>'
                 : '<p>No products available yet.</p>')}
     </section>`;
+    requestAnimationFrame(initInfinitySliders);
 }
 
 function searchResultsMarkup(query) {
@@ -1363,6 +1584,7 @@ async function deleteMessage(id) {
 }
 
 function renderPage() {
+    cleanupInfinitySliders();
     const { page } = routeInfo();
     toggleMenu(true);
     document.title = `${page === 'home' ? 'Shop' : page.replace(/-/g, ' ').replace(/\b\w/g, char => char.toUpperCase())} | ${brand}`;
@@ -2454,8 +2676,13 @@ document.addEventListener('keydown', event => {
 function refreshView() {
     if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
     const { page } = routeInfo();
-    if (page === 'home') renderHome();
-    else if (page === 'search') renderSearch();
+    if (page === 'home') {
+        const nextSig = productsSignature(getProducts());
+        if (nextSig && nextSig === lastHomeProductsSignature && document.querySelector('[data-infinity-slider]')) {
+            return;
+        }
+        renderHome();
+    } else if (page === 'search') renderSearch();
     else if (page === 'admin') {
         if (document.getElementById('product-modal')?.hidden === false) return;
         renderAdmin(lastAdminTab);

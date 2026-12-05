@@ -3,14 +3,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 function rkGitHubPagesPlugin() {
-  const staticFiles = ['styles.css', 'common.js', 'firebase-bundle.js'];
+  const staticFiles = ['styles.css', 'common.js'];
 
   return {
     name: 'rk-github-pages-static',
     enforce: 'post',
     transformIndexHtml(html) {
       return html
-        .replace(/(href|src)="\/(styles\.css|common\.js|firebase-bundle\.js)/g, '$1="./$2');
+        .replace(/(href|src)="\/(styles\.css|common\.js)/g, '$1="./$2');
     },
     closeBundle() {
       const rootDir = process.cwd();
