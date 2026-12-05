@@ -116,7 +116,8 @@ async function apiRequest(url, options = {}) {
     if (token) headers.Authorization = `Bearer ${token}`;
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 35000);
+    const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 35000;
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     let response;
     try {
@@ -184,7 +185,7 @@ async function loadStoreData({ silent = false } = {}) {
     let attempts = 2;
     while (attempts > 0) {
         try {
-            const storeData = await apiRequest('/api/store');
+            const storeData = await apiRequest('/api/store', { timeoutMs: 11000 });
             store.loadError = false;
             store.products = Array.isArray(storeData.products) ? storeData.products : [];
             store.categories = Array.isArray(storeData.categories) ? storeData.categories : [];
@@ -196,7 +197,7 @@ async function loadStoreData({ silent = false } = {}) {
         } catch (error) {
             attempts--;
             if (attempts > 0) {
-                await new Promise(resolve => setTimeout(resolve, 2000));
+                await new Promise(resolve => setTimeout(resolve, 1000));
             } else {
                 console.warn('Could not load storefront data:', error);
                 if (!silent) {
@@ -313,13 +314,13 @@ async function syncSession({ redraw = false } = {}) {
 const authReady = syncSession({ redraw: true });
 
 // The shop waits only for the product list, never for login, so visitors who are not
-// logged in see the goods straight away. Allow up to 45 s for Render cold starts.
+// logged in see the goods straight away without stalling on slow backends.
 const dataReady = Promise.race([
     loadStoreData(),
     new Promise(resolve => setTimeout(() => {
         console.warn('Server is slow to respond; showing the shop with what has loaded.');
         resolve();
-    }, 45000))
+    }, 12000))
 ]);
 
 function logout() {

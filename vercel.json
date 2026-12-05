@@ -4,11 +4,6 @@
   "framework": null,
   "buildCommand": "npm run build",
   "outputDirectory": "public",
-  "functions": {
-    "api/index.js": {
-      "maxDuration": 30
-    }
-  },
   "rewrites": [
     {
       "source": "/api",
@@ -19,7 +14,7 @@
       "destination": "/api/index.js?__vercel_path=$1"
     },
     {
-      "source": "/(.*)",
+      "source": "/((?!api/|assets/|.*\\.).*)",
       "destination": "/index.html"
     }
   ]

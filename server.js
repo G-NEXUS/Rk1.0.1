@@ -20,7 +20,7 @@ const RAW_UPSTREAM = process.env.UPSTREAM_API_URL !== undefined
 const UPSTREAM_API_URL = RAW_UPSTREAM && RAW_UPSTREAM.toLowerCase() !== 'none'
   ? RAW_UPSTREAM.replace(/\/+$/, '')
   : '';
-const UPSTREAM_TIMEOUT_MS = process.env.VERCEL ? 18000 : 45000;
+const UPSTREAM_TIMEOUT_MS = process.env.VERCEL ? 8500 : 45000;
 
 const DEFAULT_ADMIN_EMAIL = 'choolwechingobe2@gmail.com';
 const ADMIN_EMAIL = String(process.env.ADMIN_EMAIL || DEFAULT_ADMIN_EMAIL).trim().toLowerCase();
@@ -343,6 +343,19 @@ app.get('/api/products/:id/photo/:index', async (req, res, next) => {
       const rawProducts = await loadAllRawProducts();
       media.registerProductsList(rawProducts);
       photo = media.getCachedPhoto(productId, index, versionHash);
+    }
+    if (!photo && useUpstreamProxy()) {
+      const upstreamRes = await fetchUpstream(req.originalUrl);
+      if (upstreamRes.ok) {
+        const contentType = upstreamRes.headers.get('content-type') || 'image/jpeg';
+        const cacheControl = upstreamRes.headers.get('cache-control') || 'public, max-age=31536000, immutable';
+        const upstreamEtag = upstreamRes.headers.get('etag');
+        const buf = Buffer.from(await upstreamRes.arrayBuffer());
+        res.setHeader('Content-Type', contentType);
+        res.setHeader('Cache-Control', cacheControl);
+        if (upstreamEtag) res.setHeader('ETag', upstreamEtag);
+        return res.send(buf);
+      }
     }
     if (!photo) {
       return res.status(404).send('Photo not found');

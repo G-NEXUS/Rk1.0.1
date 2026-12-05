@@ -9,6 +9,7 @@ module.exports = (req, res) => {
       const cleanPath = forwardedPath.replace(/^\/+/, '');
       const qs = parsed.searchParams.toString();
       req.url = (cleanPath ? `/api/${cleanPath}` : '/api') + (qs ? `?${qs}` : '');
+      req.originalUrl = req.url;
     }
   } catch {
     // Keep original req.url if parsing fails

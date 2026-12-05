@@ -247,7 +247,7 @@ async function connectDB() {
   }
 
   const options = {
-    serverSelectionTimeoutMS: 5000,
+    serverSelectionTimeoutMS: process.env.VERCEL ? 3500 : 5000,
   };
   const dbName = (process.env.MONGODB_DB || process.env.MONGODB_DB_NAME || '').trim();
   if (dbName) {
