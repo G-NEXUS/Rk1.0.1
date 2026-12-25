@@ -8,7 +8,7 @@
     <meta name="description" content="Everyday essentials, selected with care.">
     <meta property="og:title" content="RK CONNEKT">
     <meta property="og:description" content="Everyday essentials, selected with care.">
-    <link rel="stylesheet" href="/styles.css?v=36">
+    <link rel="stylesheet" href="/styles.css?v=39">
 </head>
 <body>
     <nav class="top-nav" aria-label="Main navigation">
@@ -353,6 +353,12 @@
                 </span>
                 <span class="bottom-nav-label">Search</span>
             </a>
+            <a href="#/loans" class="bottom-nav-item" data-nav="loans">
+                <span class="bottom-nav-icon">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="6" width="19" height="12" rx="2"/><circle cx="12" cy="12" r="2.5"/><path d="M6 10v4M18 10v4"/></svg>
+                </span>
+                <span class="bottom-nav-label">Loans</span>
+            </a>
             <a href="#/profile" class="bottom-nav-item" data-nav="profile">
                 <span class="bottom-nav-icon">
                     <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4.5 20a7.5 7.5 0 0 1 15 0"/></svg>
@@ -374,6 +380,20 @@
         </div>
     </div>
 
-    <script src="/common.js?v=36"></script>
+    <div id="nrc-preview-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="nrc-preview-title" hidden onclick="if (event.target === this) closeNrcPreviewModal()">
+        <div class="form-container nrc-modal-content">
+            <div class="nrc-modal-head">
+                <h3 id="nrc-preview-title">NRC Photo Copy</h3>
+                <button type="button" class="auth-close" aria-label="Close NRC preview" onclick="closeNrcPreviewModal()">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+                </button>
+            </div>
+            <div class="nrc-modal-body">
+                <img id="nrc-preview-modal-img" alt="NRC Photo Copy">
+            </div>
+        </div>
+    </div>
+
+    <script src="/common.js?v=39"></script>
 </body>
 </html>

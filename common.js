@@ -13,11 +13,20 @@ const store = {
     subcategories: {},       // { [categoryName]: string[] }
     allOrders: [],      // admin only
     myOrders: [],       // signed-in customer's own orders
+    allLoans: [],       // admin only
+    myLoans: [],        // signed-in customer's own loan applications
+    loanRates: [
+        { weeks: 1, rate: 10 },
+        { weeks: 2, rate: 15 },
+        { weeks: 3, rate: 20 },
+        { weeks: 4, rate: 25 }
+    ],
     messages: [],       // contact-form messages (admin only)
     adminStats: { registeredUsers: 0, websiteVisitors: 0, totalViews: 0 },
     mediaStatus: { cloudinaryConfigured: false, cloudName: '', legacyPhotoCount: 0 },
     authProviders: { googleEnabled: false, googleClientId: '', loaded: false },
     recentOrders: {},   // orders placed in this session
+    recentLoans: [],    // loan requests submitted in this browser session
     user: null,         // { uid, name, email, isAdmin }
     loadError: false    // true when the product list could not be loaded
 };
@@ -169,6 +178,24 @@ function getCurrentUser() { return store.user; }
 function getAllOrders() { return store.allOrders; }
 function getMessages() { return store.messages; }
 function getMyOrders() { return store.myOrders; }
+function getAllLoans() { return store.allLoans; }
+function getMyLoans() { return store.myLoans; }
+function getLoanRates() {
+    const list = Array.isArray(store.loanRates) && store.loanRates.length
+        ? store.loanRates
+        : [
+            { weeks: 1, rate: 10 },
+            { weeks: 2, rate: 15 },
+            { weeks: 3, rate: 20 },
+            { weeks: 4, rate: 25 }
+        ];
+    return [...list]
+        .map(item => ({
+            weeks: Math.max(1, Math.floor(Number(item?.weeks) || 1)),
+            rate: Math.max(0, Math.round((Number(item?.rate) || 0) * 100) / 100)
+        }))
+        .sort((a, b) => a.weeks - b.weeks);
+}
 
 function getOrderById(id) {
     return store.recentOrders[id]
@@ -181,7 +208,22 @@ function rememberOrder(order) {
 }
 
 // ---------- Storefront sync ----------
+async function loadLoanRates() {
+    try {
+        const data = await apiRequest('/api/loans/rates', { timeoutMs: 10000 });
+        if (Array.isArray(data.rates) && data.rates.length) {
+            store.loanRates = data.rates
+                .map(r => ({ weeks: Math.floor(Number(r.weeks)), rate: Number(r.rate) }))
+                .filter(r => Number.isInteger(r.weeks) && r.weeks >= 1 && Number.isFinite(r.rate) && r.rate >= 0)
+                .sort((a, b) => a.weeks - b.weeks);
+        }
+    } catch {
+        // Keep current/default rates if endpoint is temporarily unreachable
+    }
+}
+
 async function loadStoreData({ silent = false } = {}) {
+    loadLoanRates();
     let attempts = 2;
     while (attempts > 0) {
         try {
@@ -223,6 +265,8 @@ async function loadUserCollections(user) {
     if (!user) {
         store.allOrders = [];
         store.myOrders = [];
+        store.allLoans = [];
+        store.myLoans = [];
         store.messages = [];
         return;
     }
@@ -238,6 +282,19 @@ async function loadUserCollections(user) {
         }
     } catch (error) {
         console.warn('Could not load orders:', error);
+    }
+    try {
+        const loansData = await apiRequest('/api/loans');
+        const loans = Array.isArray(loansData.loans) ? loansData.loans : [];
+        if (user.isAdmin) {
+            store.allLoans = loans;
+            store.myLoans = loans;
+        } else {
+            store.myLoans = loans;
+            store.allLoans = [];
+        }
+    } catch (error) {
+        console.warn('Could not load loans:', error);
     }
     if (user.isAdmin) {
         try {
@@ -280,6 +337,8 @@ async function syncSession({ redraw = false } = {}) {
         store.user = null;
         store.allOrders = [];
         store.myOrders = [];
+        store.allLoans = [];
+        store.myLoans = [];
         store.messages = [];
         authSettled = true;
         if (redraw && appReady && typeof renderPage === 'function') renderPage();
@@ -302,6 +361,8 @@ async function syncSession({ redraw = false } = {}) {
     } else {
         store.allOrders = [];
         store.myOrders = [];
+        store.allLoans = [];
+        store.myLoans = [];
         store.messages = [];
     }
 
@@ -328,7 +389,14 @@ function logout() {
     store.user = null;
     store.allOrders = [];
     store.myOrders = [];
+    store.allLoans = [];
+    store.myLoans = [];
     store.messages = [];
+    adminLoanRatesDraft = null;
+    loanRatesDirty = false;
+    loanDraft.nrcPhotos = [];
+    loanDraft.processingNrc = false;
+    loanDraft.submittedLoan = null;
     document.body.classList.remove('is-admin-view');
     apiRequest('/api/auth/logout', { method: 'POST' }).catch(() => {});
     window.location.hash = '#/home';
@@ -485,6 +553,8 @@ function updateBottomNav(page) {
         activeKey = 'profile';
     } else if (page === 'search') {
         activeKey = 'search';
+    } else if (page === 'loans') {
+        activeKey = 'loans';
     } else if (['home', 'product'].includes(page)) {
         activeKey = 'home';
     }
@@ -1031,6 +1101,7 @@ function profileQuickLinksMarkup() {
     return `<section class="profile-links-card" aria-label="Store information and legal">
         <p class="profile-links-title">Store Info &amp; Help</p>
         <div class="profile-links-grid">
+            <a href="#/loans" class="profile-quick-link"><span>Loans &amp; Financing</span><span aria-hidden="true">→</span></a>
             <a href="#/about" class="profile-quick-link"><span>About Us</span><span aria-hidden="true">→</span></a>
             <a href="#/contact" class="profile-quick-link"><span>Contact</span><span aria-hidden="true">→</span></a>
             <a href="#/faq" class="profile-quick-link"><span>FAQ</span><span aria-hidden="true">→</span></a>
@@ -1282,6 +1353,8 @@ function renderAdmin(tab = 'overview') {
                     </article>`;
                 }).join('') : '<p class="empty-msg">No categories created yet. Add your first category above.</p>'}
             </div>`;
+    } else if (tab === 'loans') {
+        content = loansAdminMarkup(getAllLoans());
     } else if (tab === 'contacts') {
         content = contactsMarkup(getMessages());
     } else if (tab === 'reports') {
@@ -1289,6 +1362,7 @@ function renderAdmin(tab = 'overview') {
     } else {
         content = orderTrackingMarkup(orders);
     }
+    const pendingLoansCount = getAllLoans().filter(item => item.status === 'Pending').length;
     const adminNavItems = [
         {
             key: 'overview',
@@ -1304,6 +1378,12 @@ function renderAdmin(tab = 'overview') {
             key: 'orders',
             label: 'Orders',
             icon: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-3"/><rect x="9" y="3" width="6" height="4" rx="1"/><path d="M8 12h8M8 16h5"/></svg>'
+        },
+        {
+            key: 'loans',
+            label: 'Loans',
+            badge: pendingLoansCount,
+            icon: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="6" width="19" height="12" rx="2"/><circle cx="12" cy="12" r="2.5"/><path d="M6 10v4M18 10v4"/></svg>'
         },
         {
             key: 'reports',
@@ -1617,7 +1697,7 @@ function renderPage() {
         return;
     }
     const pages = {
-        home: renderHome, search: renderSearch, product: renderProduct,
+        home: renderHome, search: renderSearch, loans: renderLoans, product: renderProduct,
         login: showLoginPage, register: showRegisterPage,
         'forgot-password': () => showTemplate('tpl-forgot-password'),
         'reset-password': () => showTemplate('tpl-reset-password'),
@@ -1629,6 +1709,903 @@ function renderPage() {
     (pages[page] || renderHome)();
     app.removeAttribute('aria-busy');
     updateCartCount();
+}
+
+// ---------- Loans Page & Admin Loan Management ----------
+function formatWeeksLabel(weeks) {
+    const n = Math.max(1, Math.floor(Number(weeks) || 1));
+    return n === 1 ? '1 Week' : `${n} Weeks`;
+}
+
+const NRC_PHOTO_BUDGET = 260000;
+const NRC_PHOTO_MAX_SIDE = 1200;
+const MAX_NRC_PHOTOS = 2;
+
+const loanDraft = {
+    amount: 1500,
+    weeks: 1,
+    nrcPhotos: [],
+    processingNrc: false,
+    submittedLoan: null
+};
+
+let adminLoanRatesDraft = null;
+let loanRatesDirty = false;
+
+function isSafeImageSrc(src) {
+    if (typeof src !== 'string') return false;
+    const trimmed = src.trim();
+    return /^data:image\/(?:jpeg|jpg|png|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(trimmed)
+        || /^https:\/\/[^\s]+$/i.test(trimmed);
+}
+
+function getLoanRateTier(weeks) {
+    const rates = getLoanRates();
+    const target = Number(weeks);
+    return rates.find(t => t.weeks === target) || rates[0];
+}
+
+function calculateLoanBreakdown(amount, weeks) {
+    const rawAmount = Number(amount);
+    const principal = Number.isFinite(rawAmount) && rawAmount > 0 ? Math.min(100000, rawAmount) : 0;
+    const tier = getLoanRateTier(weeks);
+    const amountToAdd = Math.round((principal * (tier.rate / 100)) * 100) / 100;
+    const totalRepayable = Math.round((principal + amountToAdd) * 100) / 100;
+    return {
+        principal,
+        weeks: tier.weeks,
+        label: formatWeeksLabel(tier.weeks),
+        rate: tier.rate,
+        amountToAdd,
+        totalRepayable
+    };
+}
+
+function getLoanNrcPhotos(loan) {
+    if (!loan || typeof loan !== 'object') return [];
+    const fromArray = Array.isArray(loan.nrcPhotos)
+        ? loan.nrcPhotos.filter(isSafeImageSrc).slice(0, MAX_NRC_PHOTOS)
+        : [];
+    if (fromArray.length) return fromArray;
+    return isSafeImageSrc(loan.nrcPhoto) ? [loan.nrcPhoto.trim()] : [];
+}
+
+function formatLoanWhatsAppMessage(loan) {
+    const amountToAdd = loan.amountToAdd !== undefined
+        ? Number(loan.amountToAdd)
+        : Math.max(0, (Number(loan.totalRepayable) || 0) - (Number(loan.amount) || 0));
+    const nrcCount = getLoanNrcPhotos(loan).length;
+    const lines = [
+        '💵 *RK CONNEKT Loan Application*',
+        '-------------------------',
+        `• Reference: ${loan.id}`,
+        `• Type: Collateral Cash Loan`,
+        `• Name: ${loan.applicantName}`,
+        `• Phone: ${loan.phone}`,
+        ...(loan.nrc ? [`• NRC: ${loan.nrc}`] : []),
+        ...(nrcCount ? [`• NRC Photos: ${nrcCount} photo${nrcCount === 1 ? '' : 's'} uploaded in application`] : []),
+        ...(loan.collateral ? [`• Collateral Item: ${loan.collateral}`] : []),
+        `• Amount Requested: ${formatMoney(loan.amount)}`,
+        `• Number of Weeks: ${loan.termLabel || formatWeeksLabel(loan.weeks)} (${loan.interestRate}%)`,
+        `• Amount to be Added: +${formatMoney(amountToAdd)}`,
+        `• Total to Repay: ${formatMoney(loan.totalRepayable)}`,
+        ...(loan.purpose ? [`• Notes: ${loan.purpose}`] : []),
+        '-------------------------',
+        'Please review my loan application!'
+    ];
+    return lines.join('\n');
+}
+
+function syncLoanCalculatorUi(source = '') {
+    const breakdown = calculateLoanBreakdown(loanDraft.amount, loanDraft.weeks);
+    loanDraft.weeks = breakdown.weeks;
+
+    const principalEl = document.getElementById('loan-calc-principal');
+    const rateEl = document.getElementById('loan-calc-rate');
+    const feeEl = document.getElementById('loan-calc-fee');
+    const feePctEl = document.getElementById('loan-calc-fee-pct');
+    const totalEl = document.getElementById('loan-calc-total');
+    const calcAmountInput = document.getElementById('loan-calc-amount');
+    const formAmountInput = document.getElementById('loan-amount');
+    const formWeeksDisplay = document.getElementById('loan-form-weeks-display');
+    const formWeeksInput = document.getElementById('loan-weeks');
+    const formAddedEl = document.getElementById('loan-form-added');
+    const formTotalEl = document.getElementById('loan-form-total');
+
+    if (principalEl) principalEl.textContent = formatMoney(breakdown.principal);
+    if (rateEl) rateEl.textContent = `${breakdown.label} (${breakdown.rate}%)`;
+    if (feeEl) feeEl.textContent = `+${formatMoney(breakdown.amountToAdd)}`;
+    if (feePctEl) feePctEl.textContent = `(${breakdown.rate}%)`;
+    if (totalEl) totalEl.textContent = formatMoney(breakdown.totalRepayable);
+
+    if (formWeeksDisplay) formWeeksDisplay.textContent = `${breakdown.label} (${breakdown.rate}%)`;
+    if (formWeeksInput) formWeeksInput.value = String(breakdown.weeks);
+    if (formAddedEl) formAddedEl.textContent = `+${formatMoney(breakdown.amountToAdd)}`;
+    if (formTotalEl) formTotalEl.textContent = formatMoney(breakdown.totalRepayable);
+
+    if (calcAmountInput && source !== 'calc-input') {
+        calcAmountInput.value = breakdown.principal > 0 ? String(breakdown.principal) : '';
+    }
+    if (formAmountInput && source !== 'form-input') {
+        formAmountInput.value = breakdown.principal > 0 ? String(breakdown.principal) : '';
+    }
+
+    document.querySelectorAll('.loan-term-pill').forEach(btn => {
+        const active = Number(btn.dataset.weeks) === breakdown.weeks;
+        btn.classList.toggle('is-active', active);
+        btn.setAttribute('aria-pressed', String(active));
+    });
+}
+
+function focusLoanCalculatorWeeks() {
+    const weeksGroup = document.getElementById('loan-calc-weeks-group');
+    if (weeksGroup) {
+        weeksGroup.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        const activePill = weeksGroup.querySelector('.loan-term-pill.is-active') || weeksGroup.querySelector('.loan-term-pill');
+        activePill?.focus();
+    }
+}
+
+function selectLoanWeeks(weeks) {
+    const parsed = Math.floor(Number(weeks));
+    if (!Number.isInteger(parsed)) return;
+    loanDraft.weeks = getLoanRateTier(parsed).weeks;
+    syncLoanCalculatorUi('weeks');
+}
+
+function updateLoanAmount(value, source = '') {
+    const raw = String(value ?? '').trim();
+    if (raw === '') {
+        loanDraft.amount = 0;
+        syncLoanCalculatorUi(source);
+        return;
+    }
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed < 0) return;
+    loanDraft.amount = Math.min(100000, Math.round(parsed * 100) / 100);
+    syncLoanCalculatorUi(source);
+}
+
+function renderDraftNrcPreviewsMarkup() {
+    return loanDraft.nrcPhotos.map((item, idx) => `<div class="nrc-preview-wrap">
+        <button type="button" class="nrc-thumb-btn" onclick="openDraftNrcPreview(${idx})" aria-label="View full NRC photo ${idx + 1}">
+            <img class="nrc-preview-img" src="${item.dataUrl}" alt="NRC photo ${idx + 1} preview">
+        </button>
+        <div class="nrc-preview-meta">
+            <span class="nrc-preview-label">Photo ${idx + 1} of ${MAX_NRC_PHOTOS}</span>
+            <strong>${escapeHtml(item.name || `NRC Photo ${idx + 1}`)}</strong>
+            <div class="nrc-preview-actions">
+                <button type="button" class="btn btn-outline btn-small" onclick="openDraftNrcPreview(${idx})">Preview</button>
+                <button type="button" class="remove-btn" onclick="removeNrcPhoto(${idx})">Remove</button>
+            </div>
+        </div>
+    </div>`).join('');
+}
+
+function syncNrcUploadUi(statusMessage = '', isError = false) {
+    const previewList = document.getElementById('loan-nrc-preview-list');
+    const actionsWrap = document.getElementById('loan-nrc-upload-actions');
+    const countBadge = document.getElementById('loan-nrc-count-badge');
+    const statusEl = document.getElementById('loan-nrc-status');
+    const uploadBox = document.getElementById('loan-nrc-upload-box');
+    const count = loanDraft.nrcPhotos.length;
+    const isFull = count >= MAX_NRC_PHOTOS;
+
+    if (uploadBox) uploadBox.classList.toggle('has-photo', count > 0);
+    if (countBadge) {
+        countBadge.hidden = count === 0;
+        countBadge.textContent = `${count} / ${MAX_NRC_PHOTOS}`;
+    }
+    if (actionsWrap) {
+        actionsWrap.hidden = isFull;
+    }
+    if (previewList) {
+        previewList.hidden = count === 0;
+        previewList.innerHTML = count > 0 ? renderDraftNrcPreviewsMarkup() : '';
+    }
+    if (statusEl) {
+        statusEl.textContent = statusMessage;
+        statusEl.classList.toggle('is-error', isError);
+        statusEl.hidden = !statusMessage;
+    }
+}
+
+async function handleNrcPhotoSelect(event) {
+    const input = event.target;
+    const files = Array.from(input?.files || []);
+    if (!files.length) return;
+
+    const slotsLeft = MAX_NRC_PHOTOS - loanDraft.nrcPhotos.length;
+    if (slotsLeft <= 0) {
+        syncNrcUploadUi('Maximum of 2 photos added. Remove one to replace it.', true);
+        input.value = '';
+        return;
+    }
+
+    const toProcess = files.slice(0, slotsLeft);
+    const skippedExtra = files.length > slotsLeft;
+
+    loanDraft.processingNrc = true;
+    syncNrcUploadUi(`Preparing ${toProcess.length === 1 ? 'photo' : 'photos'}…`, false);
+
+    let added = 0;
+    let lastError = '';
+    try {
+        for (const file of toProcess) {
+            if (!isImageFile(file)) {
+                lastError = 'Please choose image files only (JPG, PNG, or WebP).';
+                continue;
+            }
+            if (file.size > MAX_RAW_PHOTO_BYTES) {
+                lastError = 'Each image must be under 20 MB.';
+                continue;
+            }
+            try {
+                const dataUrl = await compressImage(file, NRC_PHOTO_BUDGET, NRC_PHOTO_MAX_SIDE);
+                loanDraft.nrcPhotos.push({
+                    dataUrl,
+                    name: (file.name || `NRC Photo ${loanDraft.nrcPhotos.length + 1}`).slice(0, 80)
+                });
+                added++;
+            } catch (err) {
+                lastError = err.message || 'Could not read that photo. Please try again.';
+            }
+        }
+    } finally {
+        loanDraft.processingNrc = false;
+        input.value = '';
+    }
+
+    if (added > 0) {
+        const total = loanDraft.nrcPhotos.length;
+        const msg = skippedExtra
+            ? `Added ${added} photo${added === 1 ? '' : 's'} (limit is 2 photos total).`
+            : lastError
+                ? `Added ${added} photo${added === 1 ? '' : 's'}. ${lastError}`
+                : total >= MAX_NRC_PHOTOS
+                    ? '2 of 2 photos ready. Remove one if you want to change it.'
+                    : 'Photo added. You can add 1 more photo or submit now.';
+        syncNrcUploadUi(msg, false);
+    } else if (lastError) {
+        syncNrcUploadUi(lastError, true);
+        showToast(lastError, 'error');
+    } else {
+        syncNrcUploadUi('', false);
+    }
+}
+
+function removeNrcPhoto(index) {
+    const idx = Number(index);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= loanDraft.nrcPhotos.length) return;
+    loanDraft.nrcPhotos.splice(idx, 1);
+    const uploadInput = document.getElementById('loan-nrc-upload');
+    const cameraInput = document.getElementById('loan-nrc-camera');
+    if (uploadInput) uploadInput.value = '';
+    if (cameraInput) cameraInput.value = '';
+    syncNrcUploadUi('', false);
+}
+
+function openNrcPreviewModal(src, title = 'NRC Photo Copy') {
+    if (!isSafeImageSrc(src)) return;
+    const modal = document.getElementById('nrc-preview-modal');
+    const img = document.getElementById('nrc-preview-modal-img');
+    const titleEl = document.getElementById('nrc-preview-title');
+    if (!modal || !img) return;
+    img.src = src;
+    img.alt = title;
+    if (titleEl) titleEl.textContent = title;
+    modal.hidden = false;
+}
+
+function closeNrcPreviewModal() {
+    const modal = document.getElementById('nrc-preview-modal');
+    const img = document.getElementById('nrc-preview-modal-img');
+    if (modal) modal.hidden = true;
+    if (img) img.removeAttribute('src');
+}
+
+function openDraftNrcPreview(index = 0) {
+    const item = loanDraft.nrcPhotos[Number(index)];
+    if (item && isSafeImageSrc(item.dataUrl)) {
+        openNrcPreviewModal(item.dataUrl, item.name || `NRC Photo ${Number(index) + 1}`);
+    }
+}
+
+function findLoanById(loanId) {
+    const pools = [store.allLoans, store.myLoans, store.recentLoans];
+    for (const pool of pools) {
+        if (!Array.isArray(pool)) continue;
+        const found = pool.find(item => sameId(item?.id, loanId));
+        if (found) return found;
+    }
+    return null;
+}
+
+function openLoanNrcPreview(loanId, index = 0) {
+    const loan = findLoanById(loanId);
+    const photos = getLoanNrcPhotos(loan);
+    const idx = Math.max(0, Math.min(photos.length - 1, Number(index) || 0));
+    const src = photos[idx];
+    if (!loan || !isSafeImageSrc(src)) return;
+    const part = photos.length > 1 ? ` (${idx + 1}/${photos.length})` : '';
+    const label = loan.nrc ? `NRC Photo${part} — ${loan.applicantName} (${loan.nrc})` : `NRC Photo${part} — ${loan.applicantName}`;
+    openNrcPreviewModal(src, label);
+}
+
+function scrollToLoanForm() {
+    const formCard = document.getElementById('loan-application-card');
+    if (formCard) {
+        formCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        document.getElementById('loan-name')?.focus();
+    }
+}
+
+function renderMyLoansMarkup() {
+    const user = getCurrentUser();
+    const list = user ? getMyLoans() : store.recentLoans;
+    const seen = new Set();
+    const combined = [...(Array.isArray(list) ? list : []), ...(Array.isArray(store.recentLoans) ? store.recentLoans : [])]
+        .filter(item => {
+            const key = String(item?.id || '');
+            if (!key || seen.has(key)) return false;
+            seen.add(key);
+            return true;
+        })
+        .sort((a, b) => (Number(b.createdAtMs) || 0) - (Number(a.createdAtMs) || 0));
+
+    if (!combined.length) return '';
+
+    return `<section class="loans-history-section" aria-labelledby="my-loans-heading">
+        <div class="loans-section-head">
+            <h2 id="my-loans-heading">Your Loan Applications</h2>
+            <p class="form-hint">Track applications submitted from your account or this session.</p>
+        </div>
+        <div class="my-loans-list">
+            ${combined.map(loan => {
+                const safeId = escapeHtml(String(loan.id));
+                const statusClass = String(loan.status || 'Pending').toLowerCase().replace(/[^a-z0-9]+/g, '-');
+                const added = loan.amountToAdd !== undefined
+                    ? Number(loan.amountToAdd)
+                    : Math.max(0, (Number(loan.totalRepayable) || 0) - (Number(loan.amount) || 0));
+                const nrcPhotos = getLoanNrcPhotos(loan);
+                const waUrl = `https://wa.me/260961005957?text=${encodeURIComponent(formatLoanWhatsAppMessage(loan))}`;
+                return `<article class="loan-history-card">
+                    <div class="loan-history-top">
+                        <div>
+                            <span class="loan-ref-tag">${safeId}</span>
+                            <h3>Collateral Cash Loan · ${formatMoney(loan.amount)}</h3>
+                        </div>
+                        <span class="loan-status-badge is-${escapeHtml(statusClass)}">${escapeHtml(loan.status || 'Pending')}</span>
+                    </div>
+                    <p class="loan-history-meta">
+                        Weeks: <strong>${escapeHtml(loan.termLabel || formatWeeksLabel(loan.weeks))} (${Number(loan.interestRate) || 0}%)</strong>
+                        · Added: <strong>+${formatMoney(added)}</strong>
+                        · Total: <strong>${formatMoney(loan.totalRepayable)}</strong>
+                        ${loan.collateral ? ` · Collateral: ${escapeHtml(loan.collateral)}` : ''}
+                    </p>
+                    ${loan.adminNote ? `<p class="loan-admin-note">Note: ${escapeHtml(loan.adminNote)}</p>` : ''}
+                    <div class="loan-history-actions">
+                        ${nrcPhotos.map((_, idx) => `<button type="button" class="btn btn-outline btn-small" onclick="openLoanNrcPreview('${safeId}', ${idx})">${nrcPhotos.length > 1 ? `View NRC Photo ${idx + 1}` : 'View NRC Photo'}</button>`).join('')}
+                        <a href="${waUrl}" target="_blank" rel="noopener noreferrer" class="btn btn-outline btn-small">Follow Up on WhatsApp</a>
+                    </div>
+                </article>`;
+            }).join('')}
+        </div>
+    </section>`;
+}
+
+let submittingLoan = false;
+
+async function submitLoanApplication(event) {
+    event.preventDefault();
+    if (submittingLoan) return;
+    const noticeEl = document.getElementById('loan-form-notice');
+    const setNotice = (msg, isError = true) => {
+        if (!noticeEl) return;
+        noticeEl.textContent = msg;
+        noticeEl.classList.toggle('is-error', isError);
+        noticeEl.hidden = !msg;
+    };
+    setNotice('');
+
+    const applicantName = document.getElementById('loan-name')?.value.trim() || '';
+    const phone = document.getElementById('loan-phone')?.value.trim() || '';
+    const email = document.getElementById('loan-email')?.value.trim().toLowerCase() || '';
+    const nrc = document.getElementById('loan-nrc')?.value.trim() || '';
+    const amount = Number(document.getElementById('loan-amount')?.value || loanDraft.amount);
+    const weeks = Number(loanDraft.weeks);
+    const collateral = document.getElementById('loan-collateral')?.value.trim() || '';
+    const purpose = document.getElementById('loan-purpose')?.value.trim() || '';
+
+    if (!applicantName || !phone) {
+        setNotice('Please enter your full name and WhatsApp / phone number.');
+        return;
+    }
+    if (!Number.isFinite(amount) || amount < 100 || amount > 100000) {
+        setNotice('Loan amount must be between K100 and K100,000.');
+        return;
+    }
+    if (!collateral) {
+        setNotice('Please describe the collateral item for your cash loan.');
+        return;
+    }
+    if (loanDraft.processingNrc) {
+        setNotice('Please wait a moment while your NRC photo finishes processing.');
+        return;
+    }
+    if (!loanDraft.nrcPhotos.length) {
+        setNotice('Please take a photo or choose a photo of your NRC from your gallery.');
+        document.getElementById('loan-nrc-upload-box')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        return;
+    }
+
+    const submitBtn = document.getElementById('loan-submit-btn');
+    submittingLoan = true;
+    if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = 'Submitting Application…';
+    }
+
+    try {
+        const res = await apiRequest('/api/loans', {
+            method: 'POST',
+            body: {
+                applicantName,
+                phone,
+                email,
+                nrc,
+                nrcPhotos: loanDraft.nrcPhotos.map(item => item.dataUrl),
+                nrcPhotoNames: loanDraft.nrcPhotos.map(item => item.name),
+                collateral,
+                amount,
+                weeks,
+                purpose
+            }
+        });
+        const savedLoan = res?.loan;
+        if (savedLoan) {
+            store.recentLoans = [savedLoan, ...store.recentLoans];
+            if (getCurrentUser()) {
+                store.myLoans = [savedLoan, ...store.myLoans];
+                if (getCurrentUser().isAdmin) store.allLoans = [savedLoan, ...store.allLoans];
+            }
+            loanDraft.submittedLoan = savedLoan;
+        }
+        loanDraft.nrcPhotos = [];
+        showToast('Loan application submitted!', 'success');
+        renderLoans();
+        document.getElementById('loan-confirmation-banner')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    } catch (error) {
+        setNotice(error.message || 'Could not submit your loan request. Please try again.');
+        showToast(error.message || 'Could not submit loan application.', 'error');
+    } finally {
+        submittingLoan = false;
+        if (submitBtn) {
+            submitBtn.disabled = false;
+            submitBtn.textContent = 'Submit Loan Application';
+        }
+    }
+}
+
+function resetLoanConfirmation() {
+    loanDraft.submittedLoan = null;
+    renderLoans();
+}
+
+function renderLoanWeekPills(rates, activeWeeks) {
+    return `<div class="loan-term-pills" role="group" aria-label="Select number of weeks">
+        ${rates.map(tier => `<button type="button" class="loan-term-pill${tier.weeks === activeWeeks ? ' is-active' : ''}" data-weeks="${tier.weeks}" aria-pressed="${tier.weeks === activeWeeks}" onclick="selectLoanWeeks(${tier.weeks})"><span>${escapeHtml(formatWeeksLabel(tier.weeks))}</span><small>${tier.rate}%</small></button>`).join('')}
+    </div>`;
+}
+
+function renderLoans() {
+    const user = getCurrentUser();
+    const rates = getLoanRates();
+    const breakdown = calculateLoanBreakdown(loanDraft.amount, loanDraft.weeks);
+    loanDraft.weeks = breakdown.weeks;
+    const submitted = loanDraft.submittedLoan;
+    const submittedAdded = submitted
+        ? (submitted.amountToAdd !== undefined
+            ? Number(submitted.amountToAdd)
+            : Math.max(0, (Number(submitted.totalRepayable) || 0) - (Number(submitted.amount) || 0)))
+        : 0;
+    const waConfirmUrl = submitted
+        ? `https://wa.me/260961005957?text=${encodeURIComponent(formatLoanWhatsAppMessage(submitted))}`
+        : '';
+    const nrcCount = loanDraft.nrcPhotos.length;
+
+    app.innerHTML = `<section class="loans-page">
+        <header class="loans-hero">
+            <div class="loans-hero-copy">
+                <p class="eyebrow">RK CONNEKT Loans</p>
+                <h1>Quick Collateral Cash Loans</h1>
+                <p class="loans-hero-sub">Enter the amount you need and tap the number of weeks to immediately see the amount to be added and your total repayment.</p>
+            </div>
+            <div class="loans-hero-highlights">
+                <div class="loan-highlight-pill"><strong>Fast Review</strong><span>Same-day WhatsApp &amp; in-person verification</span></div>
+                <div class="loan-highlight-pill"><strong>Weekly Plans</strong><span>${escapeHtml(rates.map(r => formatWeeksLabel(r.weeks)).join(' · '))}</span></div>
+                <div class="loan-highlight-pill"><strong>Clear Totals</strong><span>Amount to be added &amp; total shown upfront</span></div>
+            </div>
+        </header>
+
+        ${submitted ? `<section id="loan-confirmation-banner" class="loan-confirmation-card" role="status">
+            <div class="loan-confirm-badge">✓ Application Received · ${escapeHtml(submitted.id)}</div>
+            <h2>Thank you, ${escapeHtml(submitted.applicantName)}!</h2>
+            <p>Your <strong>Collateral Cash Loan</strong> request for <strong>${formatMoney(submitted.amount)}</strong> over <strong>${escapeHtml(submitted.termLabel || formatWeeksLabel(submitted.weeks))}</strong> (${Number(submitted.interestRate) || 0}%, amount added <strong>+${formatMoney(submittedAdded)}</strong>, total <strong>${formatMoney(submitted.totalRepayable)}</strong>) has been saved.</p>
+            <div class="loan-confirm-actions">
+                <a href="${waConfirmUrl}" target="_blank" rel="noopener noreferrer" class="btn">Confirm via WhatsApp</a>
+                <button type="button" class="btn btn-outline" onclick="resetLoanConfirmation()">Submit Another Request</button>
+            </div>
+        </section>` : ''}
+
+        <div class="loans-grid">
+            <section class="loan-card loan-calc-card" aria-labelledby="loan-calc-heading">
+                <div class="loan-card-head">
+                    <h2 id="loan-calc-heading">Loan Calculator</h2>
+                    <p class="form-hint">Enter your amount and choose the number of weeks to see the amount to be added and total to repay.</p>
+                </div>
+
+                <div class="form-group mt-20">
+                    <label for="loan-calc-amount">Enter Loan Amount (K)</label>
+                    <input type="number" id="loan-calc-amount" class="loan-calc-amount-input" min="100" max="100000" step="10" value="${breakdown.principal > 0 ? breakdown.principal : ''}" placeholder="e.g. 1500" oninput="updateLoanAmount(this.value, 'calc-input')" onchange="updateLoanAmount(this.value, 'calc-input')">
+                </div>
+
+                <div id="loan-calc-weeks-group" class="form-group">
+                    <label>Select Number of Weeks</label>
+                    ${renderLoanWeekPills(rates, breakdown.weeks)}
+                </div>
+
+                <div class="loan-breakdown" aria-live="polite">
+                    <div class="summary-row"><span>Loan Amount</span><strong id="loan-calc-principal">${formatMoney(breakdown.principal)}</strong></div>
+                    <div class="summary-row"><span>Duration &amp; Rate</span><strong id="loan-calc-rate">${escapeHtml(breakdown.label)} (${breakdown.rate}%)</strong></div>
+                    <div class="summary-row loan-added-row"><span>Amount to be Added <small id="loan-calc-fee-pct">(${breakdown.rate}%)</small></span><strong id="loan-calc-fee">+${formatMoney(breakdown.amountToAdd)}</strong></div>
+                    <div class="summary-total summary-row"><span>Total</span><strong id="loan-calc-total">${formatMoney(breakdown.totalRepayable)}</strong></div>
+                </div>
+
+                <button type="button" class="btn btn-full mt-20" onclick="scrollToLoanForm()">Apply With These Terms</button>
+
+                <div class="loan-requirements-box">
+                    <h3>What You Need</h3>
+                    <ul>
+                        <li>Clear photo copy or photo of your valid Zambian NRC (18+ years)</li>
+                        <li>Active WhatsApp or mobile phone number</li>
+                        <li>Clean working collateral item (e.g. laptop, phone, electronics)</li>
+                    </ul>
+                </div>
+            </section>
+
+            <section id="loan-application-card" class="loan-card loan-form-card" aria-labelledby="loan-form-heading">
+                <div class="loan-card-head">
+                    <h2 id="loan-form-heading">Apply for a Collateral Loan</h2>
+                    <p class="form-hint">Fill in your details and upload a clear photo copy or take a photo of your NRC for admin review.</p>
+                </div>
+
+                <p id="loan-form-notice" class="auth-notice mb-20" role="alert" hidden></p>
+
+                <form class="loan-form" onsubmit="submitLoanApplication(event)">
+                    <div class="product-form-row">
+                        <div class="form-group">
+                            <label for="loan-name">Full Name</label>
+                            <input id="loan-name" type="text" value="${escapeHtml(user?.name || '')}" placeholder="e.g. Choolwe Chingobe" required>
+                        </div>
+                        <div class="form-group">
+                            <label for="loan-phone">Phone / WhatsApp Number</label>
+                            <input id="loan-phone" type="tel" placeholder="e.g. 0971234567" required>
+                        </div>
+                    </div>
+
+                    <div class="product-form-row">
+                        <div class="form-group">
+                            <label for="loan-email">Email Address <small>(optional)</small></label>
+                            <input id="loan-email" type="email" value="${escapeHtml(user?.email || '')}" placeholder="you@example.com">
+                        </div>
+                        <div class="form-group">
+                            <label for="loan-nrc">NRC Number <small>(recommended)</small></label>
+                            <input id="loan-nrc" type="text" placeholder="e.g. 123456/10/1">
+                        </div>
+                    </div>
+
+                    <div class="product-form-row">
+                        <div class="form-group">
+                            <label for="loan-amount">Requested Amount (K)</label>
+                            <input id="loan-amount" type="number" min="100" max="100000" step="10" value="${breakdown.principal > 0 ? breakdown.principal : ''}" placeholder="e.g. 1500" oninput="updateLoanAmount(this.value, 'form-input')" onchange="updateLoanAmount(this.value, 'form-input')" required>
+                        </div>
+                        <div class="form-group">
+                            <label>Number of Weeks</label>
+                            <input id="loan-weeks" type="hidden" value="${breakdown.weeks}">
+                            <div class="loan-selected-term-display" aria-live="polite">
+                                <strong id="loan-form-weeks-display">${escapeHtml(breakdown.label)} (${breakdown.rate}%)</strong>
+                                <button type="button" class="loan-change-weeks-btn" onclick="focusLoanCalculatorWeeks()">Change</button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="loan-form-summary-strip" aria-live="polite">
+                        <span>Amount to be Added: <strong id="loan-form-added">+${formatMoney(breakdown.amountToAdd)}</strong></span>
+                        <span>Total: <strong id="loan-form-total">${formatMoney(breakdown.totalRepayable)}</strong></span>
+                    </div>
+
+                    <div class="form-group">
+                        <label id="loan-collateral-label" for="loan-collateral">Collateral Item Description</label>
+                        <input id="loan-collateral" type="text" placeholder="e.g. HP ProBook 640 G4, iPhone 13, or electronics with charger/box" required>
+                    </div>
+
+                    <div class="form-group">
+                        <label>NRC Photos <span class="required-mark">(Required · up to 2 photos)</span></label>
+                        <div id="loan-nrc-upload-box" class="nrc-upload-box${nrcCount > 0 ? ' has-photo' : ''}">
+                            <div class="nrc-upload-top">
+                                <p class="form-hint">Take a photo or choose from your Gallery (e.g. front &amp; back). Make sure all text is clear.</p>
+                                <span id="loan-nrc-count-badge" class="nrc-count-badge"${nrcCount > 0 ? '' : ' hidden'}>${nrcCount} / ${MAX_NRC_PHOTOS}</span>
+                            </div>
+                            <div id="loan-nrc-upload-actions" class="nrc-upload-actions"${nrcCount >= MAX_NRC_PHOTOS ? ' hidden' : ''}>
+                                <label class="btn btn-small nrc-action-btn" for="loan-nrc-camera">
+                                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2Z"/><circle cx="12" cy="14" r="3.5"/></svg>
+                                    <span>Take Photo</span>
+                                </label>
+                                <input id="loan-nrc-camera" type="file" accept="image/*" capture="environment" hidden onchange="handleNrcPhotoSelect(event)">
+
+                                <label class="btn btn-outline btn-small nrc-action-btn" for="loan-nrc-upload">
+                                    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m21 16-5-5L5 20"/></svg>
+                                    <span>Choose from Gallery</span>
+                                </label>
+                                <input id="loan-nrc-upload" type="file" accept="image/*" multiple hidden onchange="handleNrcPhotoSelect(event)">
+                            </div>
+                            <p id="loan-nrc-status" class="nrc-status-msg" role="status" hidden></p>
+                            <div id="loan-nrc-preview-list" class="nrc-preview-list"${nrcCount > 0 ? '' : ' hidden'}>${nrcCount > 0 ? renderDraftNrcPreviewsMarkup() : ''}</div>
+                        </div>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="loan-purpose">Additional Notes <small>(optional)</small></label>
+                        <textarea id="loan-purpose" rows="3" placeholder="Preferred collection/inspection time or extra details…"></textarea>
+                    </div>
+
+                    <button id="loan-submit-btn" type="submit" class="btn btn-full">Submit Loan Application</button>
+                </form>
+            </section>
+        </div>
+
+        <section class="loan-steps-section" aria-label="How RK CONNEKT loans work">
+            <h2 class="section-title">How It Works</h2>
+            <div class="loan-steps-grid">
+                <article class="loan-step-card">
+                    <span class="loan-step-num">1</span>
+                    <h3>Estimate &amp; Apply</h3>
+                    <p>Enter your amount and tap the number of weeks to preview the added amount and total, then upload your NRC and submit.</p>
+                </article>
+                <article class="loan-step-card">
+                    <span class="loan-step-num">2</span>
+                    <h3>Quick Verification</h3>
+                    <p>Our team checks your NRC photo and confirms your collateral item on WhatsApp or in person.</p>
+                </article>
+                <article class="loan-step-card">
+                    <span class="loan-step-num">3</span>
+                    <h3>Receive Your Cash</h3>
+                    <p>Once approved and your collateral is verified, receive your cash disbursement right away.</p>
+                </article>
+            </div>
+        </section>
+
+        ${renderMyLoansMarkup()}
+    </section>`;
+}
+
+function getAdminLoanRatesDraft() {
+    if (!Array.isArray(adminLoanRatesDraft) || !adminLoanRatesDraft.length) {
+        adminLoanRatesDraft = getLoanRates().map(r => ({ ...r }));
+    }
+    return adminLoanRatesDraft;
+}
+
+function updateAdminRateDraft(index, field, value) {
+    const draft = getAdminLoanRatesDraft();
+    const row = draft[Number(index)];
+    if (!row) return;
+    loanRatesDirty = true;
+    row[field] = value === '' ? '' : Number(value);
+}
+
+function addAdminLoanRateTier(event) {
+    event.preventDefault();
+    const weeksInput = document.getElementById('new-rate-weeks');
+    const pctInput = document.getElementById('new-rate-pct');
+    const weeks = Math.floor(Number(weeksInput?.value));
+    const rate = Math.round(Number(pctInput?.value) * 100) / 100;
+    if (!Number.isInteger(weeks) || weeks < 1 || weeks > 52) {
+        showToast('Enter a whole number of weeks between 1 and 52.', 'error');
+        return;
+    }
+    if (!Number.isFinite(rate) || rate < 0 || rate > 500) {
+        showToast('Enter a percentage between 0 and 500.', 'error');
+        return;
+    }
+    const draft = getAdminLoanRatesDraft();
+    const existingIdx = draft.findIndex(item => Number(item.weeks) === weeks);
+    if (existingIdx >= 0) {
+        draft[existingIdx].rate = rate;
+    } else {
+        draft.push({ weeks, rate });
+    }
+    draft.sort((a, b) => Number(a.weeks) - Number(b.weeks));
+    loanRatesDirty = true;
+    renderAdmin('loans');
+}
+
+function removeAdminLoanRateTier(index) {
+    const draft = getAdminLoanRatesDraft();
+    if (draft.length <= 1) {
+        showToast('Keep at least one week rate.', 'error');
+        return;
+    }
+    draft.splice(Number(index), 1);
+    loanRatesDirty = true;
+    renderAdmin('loans');
+}
+
+async function saveAdminLoanRates(event) {
+    if (event) event.preventDefault();
+    const draft = getAdminLoanRatesDraft().map(row => ({
+        weeks: Math.floor(Number(row.weeks)),
+        rate: Math.round(Number(row.rate) * 100) / 100
+    }));
+    const invalid = draft.some(row => !Number.isInteger(row.weeks) || row.weeks < 1 || row.weeks > 52 || !Number.isFinite(row.rate) || row.rate < 0 || row.rate > 500);
+    if (invalid || !draft.length) {
+        showToast('Each row needs weeks (1–52) and percentage (0–500%).', 'error');
+        return;
+    }
+    const saveBtn = document.getElementById('save-loan-rates-btn');
+    if (saveBtn) {
+        saveBtn.disabled = true;
+        saveBtn.textContent = 'Saving…';
+    }
+    try {
+        const res = await apiRequest('/api/admin/loans/rates', {
+            method: 'PUT',
+            body: { rates: draft }
+        });
+        if (Array.isArray(res?.rates) && res.rates.length) {
+            store.loanRates = res.rates;
+            adminLoanRatesDraft = res.rates.map(r => ({ ...r }));
+        }
+        loanRatesDirty = false;
+        showToast('Loan weekly percentages saved!', 'success');
+    } catch (error) {
+        showToast(error.message || 'Could not save loan percentages.', 'error');
+    } finally {
+        if (saveBtn) {
+            saveBtn.disabled = false;
+            saveBtn.textContent = 'Save Percentages';
+        }
+    }
+    renderAdmin('loans');
+}
+
+function loansAdminMarkup(loans) {
+    const list = Array.isArray(loans) ? loans : [];
+    const pendingCount = list.filter(l => l.status === 'Pending').length;
+    const activeTotal = list
+        .filter(l => ['Approved', 'Active'].includes(l.status))
+        .reduce((sum, l) => sum + (Number(l.amount) || 0), 0);
+    const rateRows = getAdminLoanRatesDraft();
+
+    return `<section class="loan-rates-admin-card" aria-labelledby="loan-rates-heading">
+            <div class="loan-rates-admin-head">
+                <div>
+                    <h2 id="loan-rates-heading">Loan Calculator Percentages</h2>
+                    <p class="form-hint">Set the percentage added for each number of weeks. The public loan calculator uses these percentages immediately after saving.</p>
+                </div>
+                ${loanRatesDirty ? '<span class="loan-rates-unsaved">Unsaved changes</span>' : ''}
+            </div>
+            <form class="loan-rates-form" onsubmit="saveAdminLoanRates(event)">
+                <div class="loan-rates-rows">
+                    ${rateRows.map((row, idx) => `<div class="loan-rate-row">
+                        <label>
+                            <span>Weeks</span>
+                            <input type="number" min="1" max="52" step="1" value="${escapeHtml(String(row.weeks))}" oninput="updateAdminRateDraft(${idx}, 'weeks', this.value)" required>
+                        </label>
+                        <label>
+                            <span>Percentage (%)</span>
+                            <input type="number" min="0" max="500" step="0.5" value="${escapeHtml(String(row.rate))}" oninput="updateAdminRateDraft(${idx}, 'rate', this.value)" required>
+                        </label>
+                        <button type="button" class="remove-btn" onclick="removeAdminLoanRateTier(${idx})" aria-label="Remove ${escapeHtml(String(row.weeks))} week rate">Remove</button>
+                    </div>`).join('')}
+                </div>
+                <div class="loan-rates-actions">
+                    <button id="save-loan-rates-btn" type="submit" class="btn">Save Percentages</button>
+                </div>
+            </form>
+            <form class="loan-rate-add-form" onsubmit="addAdminLoanRateTier(event)">
+                <input id="new-rate-weeks" type="number" min="1" max="52" step="1" placeholder="Weeks (e.g. 6)" aria-label="New number of weeks" required>
+                <input id="new-rate-pct" type="number" min="0" max="500" step="0.5" placeholder="Percentage % (e.g. 30)" aria-label="Percentage for new week tier" required>
+                <button type="submit" class="btn btn-outline btn-small">+ Add Week Rate</button>
+            </form>
+        </section>
+
+        <div class="inventory-topbar mt-20">
+            <div class="inventory-title-group">
+                <h2>Loan Applications</h2>
+                <span class="inventory-count">${list.length} application${list.length === 1 ? '' : 's'} · ${pendingCount} pending · ${formatMoney(activeTotal)} active/approved</span>
+            </div>
+        </div>
+        ${list.length ? `<div class="admin-loans-list">
+            ${list.map(loan => {
+                const safeId = escapeHtml(String(loan.id));
+                const statusClass = String(loan.status || 'Pending').toLowerCase().replace(/[^a-z0-9]+/g, '-');
+                const added = loan.amountToAdd !== undefined
+                    ? Number(loan.amountToAdd)
+                    : Math.max(0, (Number(loan.totalRepayable) || 0) - (Number(loan.amount) || 0));
+                const dateStr = loan.createdAtMs
+                    ? new Date(Number(loan.createdAtMs)).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' })
+                    : '';
+                const nrcPhotos = getLoanNrcPhotos(loan);
+                return `<article class="admin-loan-card">
+                    <div class="loan-history-top">
+                        <div>
+                            <span class="loan-ref-tag">${safeId}</span>
+                            <h3>${escapeHtml(loan.applicantName)} — ${formatMoney(loan.amount)}</h3>
+                            <p class="loan-history-meta">${escapeHtml(loan.phone)}${loan.email ? ` · ${escapeHtml(loan.email)}` : ''}${loan.nrc ? ` · NRC: ${escapeHtml(loan.nrc)}` : ''}${dateStr ? ` · ${escapeHtml(dateStr)}` : ''}</p>
+                        </div>
+                        <span class="loan-status-badge is-${escapeHtml(statusClass)}">${escapeHtml(loan.status || 'Pending')}</span>
+                    </div>
+                    <p class="loan-history-meta">
+                        <strong>Collateral Cash Loan</strong>
+                        · Weeks: <strong>${escapeHtml(loan.termLabel || formatWeeksLabel(loan.weeks))} (${Number(loan.interestRate) || 0}%)</strong>
+                        · Added: <strong>+${formatMoney(added)}</strong>
+                        · Total: <strong>${formatMoney(loan.totalRepayable)}</strong>
+                    </p>
+                    ${loan.collateral ? `<p class="loan-history-meta">Collateral: ${escapeHtml(loan.collateral)}</p>` : ''}
+                    ${loan.purpose ? `<p class="loan-history-meta">Notes: ${escapeHtml(loan.purpose)}</p>` : ''}
+                    ${nrcPhotos.length ? `<div class="admin-nrc-row">
+                        ${nrcPhotos.map((src, idx) => `<div class="admin-nrc-item">
+                            <button type="button" class="nrc-thumb-btn is-compact" onclick="openLoanNrcPreview('${safeId}', ${idx})" aria-label="Open NRC photo ${idx + 1} for ${escapeHtml(loan.applicantName)}">
+                                <img src="${src}" alt="NRC photo ${idx + 1} for ${escapeHtml(loan.applicantName)}" class="nrc-admin-thumb">
+                            </button>
+                            <button type="button" class="btn btn-outline btn-small" onclick="openLoanNrcPreview('${safeId}', ${idx})">${nrcPhotos.length > 1 ? `View Photo ${idx + 1}` : 'View NRC Photo'}</button>
+                        </div>`).join('')}
+                    </div>` : '<p class="loan-history-meta nrc-missing-note">No NRC photo uploaded.</p>'}
+                    <div class="admin-loan-controls">
+                        <label>
+                            <span>Status</span>
+                            <select onchange="updateAdminLoanStatus('${safeId}', this.value)">
+                                ${['Pending', 'Approved', 'Active', 'Repaid', 'Declined'].map(s => `<option value="${s}"${loan.status === s ? ' selected' : ''}>${s}</option>`).join('')}
+                            </select>
+                        </label>
+                        <button type="button" class="remove-btn" onclick="deleteAdminLoan('${safeId}')">Delete</button>
+                    </div>
+                </article>`;
+            }).join('')}
+        </div>` : '<p class="empty-msg">No loan applications submitted yet.</p>'}`;
+}
+
+async function updateAdminLoanStatus(id, status) {
+    try {
+        const res = await apiRequest(`/api/admin/loans/${encodeURIComponent(id)}`, {
+            method: 'PATCH',
+            body: { status }
+        });
+        const updated = res?.loan;
+        if (updated) {
+            store.allLoans = store.allLoans.map(item => (sameId(item.id, id) ? updated : item));
+            store.myLoans = store.myLoans.map(item => (sameId(item.id, id) ? updated : item));
+        }
+        showToast(`Loan marked as ${status}.`, 'success');
+    } catch (error) {
+        showToast(error.message || 'Could not update loan status.', 'error');
+    }
+    renderAdmin('loans');
+}
+
+async function deleteAdminLoan(id) {
+    if (!(await askConfirm('Delete this loan application?'))) return;
+    try {
+        await apiRequest(`/api/admin/loans/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        store.allLoans = store.allLoans.filter(item => !sameId(item.id, id));
+        store.myLoans = store.myLoans.filter(item => !sameId(item.id, id));
+        showToast('Loan application deleted.', 'success');
+    } catch (error) {
+        showToast(error.message || 'Could not delete loan application.', 'error');
+    }
+    renderAdmin('loans');
 }
 
 function searchProducts(event) {
@@ -2493,13 +3470,13 @@ function loadImage(src) {
 }
 
 // Accepts a File or an existing data URL; returns a JPEG data URL within the per-photo size budget.
-async function compressImage(source, budget = PHOTO_BUDGET) {
+async function compressImage(source, budget = PHOTO_BUDGET, maxSide = 800) {
     const isFile = typeof source !== 'string';
     const url = isFile ? URL.createObjectURL(source) : source;
     try {
         const img = await loadImage(url);
-        let side = 800;
-        let quality = 0.8;
+        let side = maxSide;
+        let quality = 0.85;
         for (let attempt = 0; attempt < 14; attempt++) {
             const scale = Math.min(1, side / Math.max(img.width, img.height));
             const canvas = document.createElement('canvas');
@@ -2669,6 +3646,7 @@ document.addEventListener('keydown', event => {
     if (event.key === 'Escape') {
         toggleMenu(true);
         closeProductModal();
+        closeNrcPreviewModal();
     }
 });
 // Re-draw the current page when shared data changes on another device,
@@ -2685,7 +3663,13 @@ function refreshView() {
     } else if (page === 'search') renderSearch();
     else if (page === 'admin') {
         if (document.getElementById('product-modal')?.hidden === false) return;
+        if (document.getElementById('nrc-preview-modal')?.hidden === false) return;
+        if (lastAdminTab === 'loans' && loanRatesDirty) return;
         renderAdmin(lastAdminTab);
+    } else if (page === 'loans') {
+        const hasDraftText = ['loan-phone', 'loan-nrc', 'loan-collateral', 'loan-purpose']
+            .some(id => Boolean(document.getElementById(id)?.value.trim()));
+        if (!hasDraftText && !loanDraft.nrcPhotos.length && !loanDraft.processingNrc) renderLoans();
     } else if (['profile', 'dashboard'].includes(page) && lastDashboardTab === 'orders') renderDashboard('orders');
 }
 

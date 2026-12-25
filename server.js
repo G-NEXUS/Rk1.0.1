@@ -528,7 +528,12 @@ app.post('/api/admin/migrate-photos', requireDurableMongo, async (req, res, next
 
 // ---------- Upstream Proxy Middleware (when MONGODB_URI is not directly reachable) ----------
 app.use('/api', async (req, res, next) => {
-  if (req.path.startsWith('/did-you-know') || req.path.startsWith('/admin/did-you-know')) {
+  if (
+    req.path.startsWith('/did-you-know')
+    || req.path.startsWith('/admin/did-you-know')
+    || req.path.startsWith('/loans')
+    || req.path.startsWith('/admin/loans')
+  ) {
     return next();
   }
   if (!useUpstreamProxy()) return next();
@@ -1282,6 +1287,203 @@ app.put('/api/admin/did-you-know/:id', requireAdmin, handleSaveDidYouKnow);
 app.put('/api/did-you-know/:id', requireAdmin, handleSaveDidYouKnow);
 app.delete('/api/admin/did-you-know/:id', requireAdmin, handleDeleteDidYouKnow);
 app.delete('/api/did-you-know/:id', requireAdmin, handleDeleteDidYouKnow);
+
+// ---------- Loans ----------
+const VALID_LOAN_STATUSES = new Set(['Pending', 'Approved', 'Active', 'Repaid', 'Declined']);
+const LEGACY_TERM_TO_WEEKS = {
+  '1w': 1,
+  '2w': 2,
+  '3w': 3,
+  '1m': 4,
+  '2m': 8,
+  '3m': 12,
+};
+
+function formatWeeksLabel(weeks) {
+  return weeks === 1 ? '1 Week' : `${weeks} Weeks`;
+}
+
+app.get('/api/loans/rates', async (req, res, next) => {
+  try {
+    const rates = await db.getLoanRates();
+    res.json({ rates });
+  } catch (err) {
+    next(err);
+  }
+});
+
+async function handleSaveLoanRates(req, res, next) {
+  try {
+    const rawRates = req.body?.rates;
+    if (!Array.isArray(rawRates) || !rawRates.length) {
+      return res.status(400).json({ error: 'Provide at least one weekly percentage rate.' });
+    }
+    const rates = await db.saveLoanRates(rawRates);
+    return res.json({ ok: true, rates });
+  } catch (err) {
+    if (err?.status === 400) {
+      return res.status(400).json({ error: err.message });
+    }
+    return next(err);
+  }
+}
+
+app.put('/api/admin/loans/rates', requireAdmin, handleSaveLoanRates);
+app.put('/api/loans/rates', requireAdmin, handleSaveLoanRates);
+
+app.get('/api/loans', requireAuth, async (req, res, next) => {
+  try {
+    const loans = await db.listLoans(req.user);
+    res.json({ loans });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const NRC_DATA_IMAGE_RE = /^data:image\/(?:jpeg|jpg|png|webp|gif);base64,[A-Za-z0-9+/=]+$/;
+const MAX_NRC_PHOTO_LENGTH = 1500000;
+const MAX_NRC_PHOTOS = 2;
+
+app.post('/api/loans', async (req, res, next) => {
+  try {
+    const body = req.body || {};
+    const applicantName = String(body.applicantName || req.user?.name || '').trim().slice(0, 120);
+    const phone = String(body.phone || '').trim().slice(0, 40);
+    const email = String(body.email || req.user?.email || '').trim().toLowerCase().slice(0, 140);
+    const nrc = String(body.nrc || '').trim().slice(0, 60);
+    const amount = Number(body.amount);
+    const collateral = String(body.collateral || '').trim().slice(0, 300);
+    const purpose = String(body.purpose || '').trim().slice(0, 400);
+
+    let incomingPhotos = [];
+    if (Array.isArray(body.nrcPhotos)) {
+      incomingPhotos = body.nrcPhotos.map((p) => (typeof p === 'string' ? p.trim() : '')).filter(Boolean);
+    } else if (typeof body.nrcPhoto === 'string' && body.nrcPhoto.trim()) {
+      incomingPhotos = [body.nrcPhoto.trim()];
+    }
+
+    let incomingNames = [];
+    if (Array.isArray(body.nrcPhotoNames)) {
+      incomingNames = body.nrcPhotoNames.map((n) => String(n || '').trim().slice(0, 120));
+    } else if (typeof body.nrcPhotoName === 'string' && body.nrcPhotoName.trim()) {
+      incomingNames = [body.nrcPhotoName.trim().slice(0, 120)];
+    }
+
+    if (!applicantName) {
+      return res.status(400).json({ error: 'Full name is required.' });
+    }
+    if (!phone) {
+      return res.status(400).json({ error: 'Phone / WhatsApp number is required.' });
+    }
+    if (!Number.isFinite(amount) || amount < 100 || amount > 100000) {
+      return res.status(400).json({ error: 'Loan amount must be between K100 and K100,000.' });
+    }
+    if (!collateral) {
+      return res.status(400).json({ error: 'Please describe the collateral item for your loan.' });
+    }
+    if (!incomingPhotos.length) {
+      return res.status(400).json({ error: 'Please take a photo or choose a photo of your NRC from your gallery.' });
+    }
+    if (incomingPhotos.length > MAX_NRC_PHOTOS) {
+      return res.status(400).json({ error: 'You can add up to 2 NRC photos only.' });
+    }
+
+    for (const photo of incomingPhotos) {
+      const isValidDataUri = NRC_DATA_IMAGE_RE.test(photo) && photo.length <= MAX_NRC_PHOTO_LENGTH;
+      const isValidHttpsUrl = /^https:\/\/[^\s]+$/i.test(photo) && photo.length <= 1000;
+      if (!isValidDataUri && !isValidHttpsUrl) {
+        return res.status(400).json({ error: 'Please provide valid NRC images (JPG, PNG, or WebP) under 1 MB each.' });
+      }
+    }
+
+    const loanId = `LN-${Date.now()}`;
+    const storedNrcPhotos = [];
+    const cloudinaryReady = media.isCloudinaryConfigured();
+    for (let i = 0; i < incomingPhotos.length; i++) {
+      let stored = incomingPhotos[i];
+      if (cloudinaryReady && NRC_DATA_IMAGE_RE.test(stored)) {
+        try {
+          stored = await media.uploadDataUriToCloudinary(stored, { publicId: `nrc_${loanId}_${i + 1}` });
+        } catch (uploadErr) {
+          console.log('[Cloudinary NRC Upload Fallback]', loanId, i + 1, uploadErr.message);
+        }
+      }
+      storedNrcPhotos.push(stored);
+    }
+    const nrcPhotoNames = storedNrcPhotos.map((_, i) => incomingNames[i] || `NRC Photo ${i + 1}`);
+
+    const rates = await db.getLoanRates();
+    const rawWeeks = body.weeks !== undefined && body.weeks !== null && body.weeks !== ''
+      ? Number(body.weeks)
+      : LEGACY_TERM_TO_WEEKS[body.termKey];
+    const requestedWeeks = Number.isInteger(rawWeeks) ? rawWeeks : rates[0].weeks;
+    const matchedTier = rates.find((r) => r.weeks === requestedWeeks) || rates[0];
+    const weeks = matchedTier.weeks;
+    const rate = matchedTier.rate;
+    const termLabel = formatWeeksLabel(weeks);
+    const amountToAdd = Math.round((amount * (rate / 100)) * 100) / 100;
+    const totalRepayable = Math.round((amount + amountToAdd) * 100) / 100;
+
+    const loan = await db.createLoan({
+      id: loanId,
+      uid: req.user?.uid || null,
+      applicantName,
+      phone,
+      email,
+      nrc,
+      nrcPhoto: storedNrcPhotos[0],
+      nrcPhotoName: nrcPhotoNames[0],
+      nrcPhotos: storedNrcPhotos,
+      nrcPhotoNames,
+      loanType: 'cash',
+      collateral,
+      amount,
+      weeks,
+      termKey: `${weeks}w`,
+      termLabel,
+      interestRate: rate,
+      amountToAdd,
+      totalRepayable,
+      purpose,
+      status: 'Pending',
+      createdAtMs: Date.now(),
+    });
+    return res.status(201).json({ loan });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+async function handleUpdateLoan(req, res, next) {
+  try {
+    const status = req.body?.status !== undefined ? String(req.body.status).trim() : undefined;
+    const adminNote = req.body?.adminNote !== undefined ? String(req.body.adminNote).trim().slice(0, 400) : undefined;
+    if (status !== undefined && !VALID_LOAN_STATUSES.has(status)) {
+      return res.status(400).json({ error: 'Invalid loan status.' });
+    }
+    const loan = await db.updateLoanStatus(req.params.id, { status, adminNote });
+    if (!loan) {
+      return res.status(404).json({ error: 'Loan application not found.' });
+    }
+    return res.json({ ok: true, loan });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function handleDeleteLoan(req, res, next) {
+  try {
+    await db.deleteLoan(req.params.id);
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+}
+
+app.patch('/api/admin/loans/:id', requireAdmin, handleUpdateLoan);
+app.patch('/api/loans/:id', requireAdmin, handleUpdateLoan);
+app.delete('/api/admin/loans/:id', requireAdmin, handleDeleteLoan);
+app.delete('/api/loans/:id', requireAdmin, handleDeleteLoan);
 
 // Return JSON 404 for unknown API routes
 app.use('/api', (req, res) => {

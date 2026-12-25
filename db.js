@@ -114,6 +114,36 @@ const DidYouKnowSchema = new mongoose.Schema(
   { strict: false, versionKey: false, collection: 'didYouKnow' }
 );
 
+const LoanSchema = new mongoose.Schema(
+  {
+    id: { type: String, unique: true, index: true },
+    uid: { type: String, index: true },
+    applicantName: String,
+    phone: String,
+    email: String,
+    nrc: String,
+    nrcPhoto: String,
+    nrcPhotoName: String,
+    nrcPhotos: [String],
+    nrcPhotoNames: [String],
+    loanType: { type: String, default: 'cash' },
+    collateral: String,
+    amount: Number,
+    weeks: Number,
+    termKey: String,
+    termLabel: String,
+    interestRate: Number,
+    amountToAdd: Number,
+    totalRepayable: Number,
+    purpose: String,
+    status: { type: String, default: 'Pending' },
+    adminNote: String,
+    createdAtMs: { type: Number, index: true },
+    updatedAtMs: Number,
+  },
+  { strict: false, versionKey: false, collection: 'loans' }
+);
+
 const Product = mongoose.models.Product || mongoose.model('Product', ProductSchema);
 const Meta = mongoose.models.Meta || mongoose.model('Meta', MetaSchema);
 const User = mongoose.models.User || mongoose.model('User', UserSchema);
@@ -121,6 +151,7 @@ const Order = mongoose.models.Order || mongoose.model('Order', OrderSchema);
 const Message = mongoose.models.Message || mongoose.model('Message', MessageSchema);
 const PasswordReset = mongoose.models.PasswordReset || mongoose.model('PasswordReset', PasswordResetSchema);
 const DidYouKnow = mongoose.models.DidYouKnow || mongoose.model('DidYouKnow', DidYouKnowSchema);
+const Loan = mongoose.models.Loan || mongoose.model('Loan', LoanSchema);
 
 // Local fallback used only when MONGODB_URI is not configured or unreachable
 function loadLocalStore() {
@@ -138,6 +169,13 @@ function loadLocalStore() {
     messages: [],
     passwordResets: [],
     didYouKnow: [],
+    loans: [],
+    loanRates: [
+      { weeks: 1, rate: 10 },
+      { weeks: 2, rate: 15 },
+      { weeks: 3, rate: 20 },
+      { weeks: 4, rate: 25 },
+    ],
     analytics: {
       totalViews: 0,
       visitorIds: [],
@@ -992,6 +1030,180 @@ async function deleteDidYouKnow(id) {
   return result.deletedCount > 0;
 }
 
+// ---------- Loans ----------
+function normalizeLoan(doc) {
+  const obj = typeof doc.toObject === 'function' ? doc.toObject() : { ...doc };
+  const { _id, __v, ...rest } = obj;
+  const rawPhotos = Array.isArray(obj.nrcPhotos)
+    ? obj.nrcPhotos.filter((p) => typeof p === 'string' && p.trim()).slice(0, 2)
+    : [];
+  const legacySingle = typeof obj.nrcPhoto === 'string' && obj.nrcPhoto.trim() ? [obj.nrcPhoto.trim()] : [];
+  const nrcPhotos = rawPhotos.length ? rawPhotos : legacySingle;
+  const rawNames = Array.isArray(obj.nrcPhotoNames)
+    ? obj.nrcPhotoNames.map((n) => String(n || '').trim()).slice(0, 2)
+    : [];
+  const legacyName = typeof obj.nrcPhotoName === 'string' && obj.nrcPhotoName.trim() ? [obj.nrcPhotoName.trim()] : [];
+  const nrcPhotoNames = rawNames.length ? rawNames : legacyName;
+  return {
+    ...rest,
+    id: obj.id || String(_id),
+    loanType: 'cash',
+    nrcPhoto: nrcPhotos[0] || '',
+    nrcPhotoName: nrcPhotoNames[0] || '',
+    nrcPhotos,
+    nrcPhotoNames,
+    amount: Number(obj.amount) || 0,
+    interestRate: Number(obj.interestRate) || 0,
+    totalRepayable: Number(obj.totalRepayable) || 0,
+    status: String(obj.status || 'Pending'),
+    createdAtMs: Number(obj.createdAtMs) || 0,
+  };
+}
+
+async function listLoans(user) {
+  if (!isMongoReady()) {
+    const list = Array.isArray(memoryStore.loans) ? memoryStore.loans : [];
+    const filtered = user?.isAdmin
+      ? list
+      : list.filter((l) => (user?.uid && l.uid === user.uid) || (user?.email && l.email && l.email.toLowerCase() === user.email.toLowerCase()));
+    return filtered.map(normalizeLoan).sort((a, b) => b.createdAtMs - a.createdAtMs);
+  }
+  const filter = user?.isAdmin
+    ? {}
+    : {
+        $or: [
+          ...(user?.uid ? [{ uid: user.uid }] : []),
+          ...(user?.email ? [{ email: user.email.toLowerCase() }] : []),
+        ],
+      };
+  if (!user?.isAdmin && !filter.$or?.length) return [];
+  const docs = await Loan.find(filter).sort({ createdAtMs: -1 }).lean();
+  return docs.map(normalizeLoan);
+}
+
+async function createLoan(loan) {
+  const record = {
+    ...loan,
+    id: loan.id || `LN-${Date.now()}`,
+    status: String(loan.status || 'Pending'),
+    createdAtMs: Number(loan.createdAtMs) || Date.now(),
+    updatedAtMs: Date.now(),
+  };
+  if (!isMongoReady()) {
+    if (!Array.isArray(memoryStore.loans)) memoryStore.loans = [];
+    memoryStore.loans.push(record);
+    persistLocalStore();
+    return normalizeLoan(record);
+  }
+  const created = await Loan.create(record);
+  return normalizeLoan(created);
+}
+
+async function updateLoanStatus(id, { status, adminNote } = {}) {
+  const cleanId = String(id || '').trim();
+  const updateFields = { updatedAtMs: Date.now() };
+  if (status !== undefined) updateFields.status = String(status).trim();
+  if (adminNote !== undefined) updateFields.adminNote = String(adminNote).trim();
+
+  if (!isMongoReady()) {
+    if (!Array.isArray(memoryStore.loans)) memoryStore.loans = [];
+    const loan = memoryStore.loans.find((l) => String(l.id) === cleanId);
+    if (!loan) return null;
+    Object.assign(loan, updateFields);
+    persistLocalStore();
+    return normalizeLoan(loan);
+  }
+  const updated = await Loan.findOneAndUpdate(
+    { id: cleanId },
+    { $set: updateFields },
+    { new: true }
+  ).lean();
+  return updated ? normalizeLoan(updated) : null;
+}
+
+async function deleteLoan(id) {
+  const cleanId = String(id || '').trim();
+  if (!isMongoReady()) {
+    if (!Array.isArray(memoryStore.loans)) memoryStore.loans = [];
+    const before = memoryStore.loans.length;
+    memoryStore.loans = memoryStore.loans.filter((l) => String(l.id) !== cleanId);
+    if (memoryStore.loans.length < before) persistLocalStore();
+    return memoryStore.loans.length < before;
+  }
+  const result = await Loan.deleteOne({ id: cleanId });
+  return result.deletedCount > 0;
+}
+
+// ---------- Loan Weekly Percentage Rates ----------
+const DEFAULT_LOAN_RATES = [
+  { weeks: 1, rate: 10 },
+  { weeks: 2, rate: 15 },
+  { weeks: 3, rate: 20 },
+  { weeks: 4, rate: 25 },
+];
+
+function normalizeLoanRates(rawRates) {
+  if (!Array.isArray(rawRates) || !rawRates.length) {
+    return DEFAULT_LOAN_RATES.map((r) => ({ ...r }));
+  }
+  const byWeeks = new Map();
+  for (const entry of rawRates) {
+    const weeks = Math.floor(Number(entry?.weeks));
+    const rate = Math.round(Number(entry?.rate) * 100) / 100;
+    if (!Number.isInteger(weeks) || weeks < 1 || weeks > 52) continue;
+    if (!Number.isFinite(rate) || rate < 0 || rate > 500) continue;
+    byWeeks.set(weeks, { weeks, rate });
+  }
+  const list = [...byWeeks.values()].sort((a, b) => a.weeks - b.weeks);
+  return list.length ? list : DEFAULT_LOAN_RATES.map((r) => ({ ...r }));
+}
+
+async function getLoanRates() {
+  if (!isMongoReady()) {
+    return normalizeLoanRates(memoryStore.loanRates);
+  }
+  const doc = await Meta.findOne({ $or: [{ _id: 'loanRates' }, { key: 'loanRates' }] }).lean();
+  return normalizeLoanRates(doc?.rates);
+}
+
+async function saveLoanRates(rawRates) {
+  const byWeeks = new Map();
+  for (const entry of Array.isArray(rawRates) ? rawRates : []) {
+    const weeks = Math.floor(Number(entry?.weeks));
+    const rate = Math.round(Number(entry?.rate) * 100) / 100;
+    if (!Number.isInteger(weeks) || weeks < 1 || weeks > 52) {
+      const err = new Error('Number of weeks must be a whole number between 1 and 52.');
+      err.status = 400;
+      throw err;
+    }
+    if (!Number.isFinite(rate) || rate < 0 || rate > 500) {
+      const err = new Error('Percentage must be between 0% and 500%.');
+      err.status = 400;
+      throw err;
+    }
+    byWeeks.set(weeks, { weeks, rate });
+  }
+  const rates = [...byWeeks.values()].sort((a, b) => a.weeks - b.weeks);
+  if (!rates.length) {
+    const err = new Error('Add at least one week rate before saving.');
+    err.status = 400;
+    throw err;
+  }
+
+  if (!isMongoReady()) {
+    memoryStore.loanRates = rates;
+    persistLocalStore();
+    return rates;
+  }
+
+  await Meta.findOneAndUpdate(
+    { _id: 'loanRates' },
+    { $set: { key: 'loanRates', rates, updatedAtMs: Date.now() } },
+    { upsert: true, new: true }
+  );
+  return rates;
+}
+
 module.exports = {
   connectDB,
   ensureDBConnected,
@@ -1024,6 +1236,12 @@ module.exports = {
   listDidYouKnow,
   saveDidYouKnow,
   deleteDidYouKnow,
+  listLoans,
+  createLoan,
+  updateLoanStatus,
+  deleteLoan,
+  getLoanRates,
+  saveLoanRates,
   listDeletedProductIds,
   markProductDeleted,
   unmarkProductDeleted,
